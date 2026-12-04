@@ -1,0 +1,1323 @@
+//! Per-character gameplay data of Virtua Fighter 4 (PS2, SLUS-20323).
+//!
+//! Decodes:
+//! - `MOTDAT_MASK_<CHAR>.BIN` motion name tables (u32 count + NUL-terminated names).
+//! - `MOTHEAD_<CHAR>.BIN` per-motion gameplay headers (attack windows, damage, hit level,
+//!   throw links, frame-triggered events, branch tables). Layout recovered from the
+//!   relocator at ELF 0x184580 and the event dispatchers at 0x18f354 (setup list, jump
+//!   table 0x390858) and 0x190328 (frame timeline, jump table 0x3908f0).
+//! - `CTRL_<CHAR>.BIN` / `CTTR_<CHAR>.BIN` CPU controller bytecode (relocator 0x197eb8,
+//!   size table 0x516060, interpreter 0x19b268 with handler table 0x390b58).
+//! - `SMOOTH_<CHAR>.BIN` arrays of 4x4 float matrices.
+//! - `TRAINING/CMTR_<CHR>.DEMO` command-training demo input sequences and
+//!   `TRAINING/CHECKCOMMAND_<CHR>.BIN` command check tables.
+//! - The English training-mode command lists embedded in the executable
+//!   (pointer table at VA 0x3e2ad0, one list per character id).
+//!
+//! Every parse function returns a `serde_json::Value`. Field names prefixed with `u`,
+//! `i` or `f` plus a byte offset are undecoded; see NOTES.md for what is verified.
+
+use crate::util::{cstr, f32le, u16le, u32le};
+use anyhow::{Result, bail};
+use serde_json::{Map, Value, json};
+
+/// Character ids used by the engine (order of the per-character tables in the ELF,
+/// e.g. the cttr_*.bin pointers at VA 0x39dd38 and the command lists at VA 0x3e2ad0).
+pub const CHAR_IDS: [&str; 17] = [
+    "Akira", "Sarah", "Lau", "Shun", "Jeffry", "Pai", "Jacky", "Kage", "Lion", "Wolf", "Aoi",
+    "Lei-Fei", "Vanessa", "Dural", "Ayu", "Test", "Sample",
+];
+
+/// Motion bank table of the ELF (file 0x416450, VA 0x515450, 16 bytes per entry:
+/// mask name ptr, smooth name ptr, mothead name ptr, u16 first global id, u16 end id).
+/// Global motion id `g` of a bank maps to name index `g - first`.
+pub struct MotionBank {
+    pub key: &'static str,
+    pub smooth: Option<&'static str>,
+    pub first: u32,
+    #[allow(dead_code)] // exclusive end id, kept for documentation of the ELF table
+    pub end: u32,
+}
+
+/// The banks of a release (Evolution: [`EVO_MOTION_BANKS`]).
+pub fn motion_banks(v: crate::version::Version) -> &'static [MotionBank] {
+    match v {
+        crate::version::Version::Vf4Usa => &MOTION_BANKS,
+        crate::version::Version::EvoUsa => &EVO_MOTION_BANKS,
+    }
+}
+
+/// Evolution's motion bank table (SLUS_206.16 VA 0x56b660, 20 bytes per entry: motmrg name ptr, mask name ptr,
+/// smooth name ptr, mothead name ptr, u16 first global id, u16 end id); keys are the MOTMRG codes, whose members
+/// `crate::mrg` names `MOTDAT_MASK_<key>.BIN`, `MOTHEAD_<key>.BIN`, `SMOOTH_<key>.BIN`. No TEST bank; Goh (JDK)
+/// and Brad (MUE) added before Dural.
+pub const EVO_MOTION_BANKS: [MotionBank; 20] = [
+    MotionBank { key: "CMN", smooth: None, first: 0x1, end: 0x404 },
+    MotionBank { key: "AKI", smooth: Some("AKI"), first: 0x404, end: 0x546 },
+    MotionBank { key: "AOI", smooth: Some("AOI"), first: 0x546, end: 0x6f7 },
+    MotionBank { key: "JAK", smooth: Some("JAK"), first: 0x6f7, end: 0x82c },
+    MotionBank { key: "JEF", smooth: Some("JEF"), first: 0x82c, end: 0x9a8 },
+    MotionBank { key: "KAG", smooth: Some("KAG"), first: 0x9a8, end: 0xaef },
+    MotionBank { key: "LAU", smooth: Some("LAU"), first: 0xaef, end: 0xc18 },
+    MotionBank { key: "LIO", smooth: Some("LIO"), first: 0xc18, end: 0xd49 },
+    MotionBank { key: "PAI", smooth: Some("PAI"), first: 0xd49, end: 0xee1 },
+    MotionBank { key: "SAR", smooth: Some("SAR"), first: 0xee1, end: 0x1016 },
+    MotionBank { key: "SHN", smooth: Some("SHN"), first: 0x1016, end: 0x11b5 },
+    MotionBank { key: "WLF", smooth: Some("WLF"), first: 0x11b5, end: 0x1353 },
+    MotionBank { key: "LEI", smooth: Some("LEI"), first: 0x1353, end: 0x14c3 },
+    MotionBank { key: "VAN", smooth: Some("VAN"), first: 0x14c3, end: 0x1682 },
+    MotionBank { key: "JDK", smooth: Some("JDK"), first: 0x1682, end: 0x17c6 },
+    MotionBank { key: "MUE", smooth: Some("MUE"), first: 0x17c6, end: 0x1890 },
+    MotionBank { key: "DUR", smooth: Some("DUR"), first: 0x1890, end: 0x1944 },
+    MotionBank { key: "ADV1", smooth: None, first: 0x1944, end: 0x1998 },
+    MotionBank { key: "ADV2", smooth: None, first: 0x1998, end: 0x19bf },
+    MotionBank { key: "ADV3", smooth: None, first: 0x19bf, end: 0x19c0 },
+];
+
+pub const MOTION_BANKS: [MotionBank; 19] = [
+    MotionBank { key: "COMMON", smooth: None, first: 0x1, end: 0x395 },
+    MotionBank { key: "AKIRA", smooth: Some("AKIRA"), first: 0x395, end: 0x49b },
+    MotionBank { key: "AOI", smooth: Some("AOI"), first: 0x49b, end: 0x5f8 },
+    MotionBank { key: "JACKY", smooth: Some("JAC"), first: 0x5f8, end: 0x6d9 },
+    MotionBank { key: "JEFFRY", smooth: Some("JEF"), first: 0x6d9, end: 0x808 },
+    MotionBank { key: "KAGE", smooth: Some("KAGE"), first: 0x808, end: 0x91f },
+    MotionBank { key: "LAU", smooth: Some("LAU"), first: 0x91f, end: 0x9f4 },
+    MotionBank { key: "LION", smooth: Some("LION"), first: 0x9f4, end: 0xaf8 },
+    MotionBank { key: "PAI", smooth: Some("PAI"), first: 0xaf8, end: 0xc44 },
+    MotionBank { key: "SARAH", smooth: Some("SARAH"), first: 0xc44, end: 0xd36 },
+    MotionBank { key: "SHUN", smooth: Some("SHUN"), first: 0xd36, end: 0xea6 },
+    MotionBank { key: "WOLF", smooth: Some("WOLF"), first: 0xea6, end: 0xff1 },
+    MotionBank { key: "BOZ", smooth: Some("BOZ"), first: 0xff1, end: 0x110f },
+    MotionBank { key: "AYU", smooth: Some("BLK"), first: 0x110f, end: 0x131d },
+    MotionBank { key: "TEST", smooth: None, first: 0x131d, end: 0x138b },
+    MotionBank { key: "DURAL", smooth: Some("DURAL"), first: 0x138b, end: 0x1431 },
+    MotionBank { key: "ADV1", smooth: None, first: 0x1431, end: 0x146a },
+    MotionBank { key: "ADV2", smooth: None, first: 0x146a, end: 0x14d1 },
+    MotionBank { key: "ADV3", smooth: None, first: 0x14d1, end: 0x1524 },
+];
+
+/// First global motion id of a MOTHEAD/MOTDAT_MASK bank (`AKIRA`, `COMMON`, ...).
+#[allow(dead_code)] // lookup helper kept for API completeness
+pub fn bank_first_id(key: &str) -> Option<u32> {
+    MOTION_BANKS.iter().find(|b| b.key.eq_ignore_ascii_case(key)).map(|b| b.first)
+}
+
+impl MotionBank {
+    /// Global id of name index 0. COMMON's name list starts with an uncounted "NULL" entry, so its
+    /// name index equals the global id (checked against id constants in the hit code, e.g. 0x208 =
+    /// VFX_TD_NORMAL); the other banks start at `first`. MOTHEAD tables start at `first` (COMMON's
+    /// entry 0 is id 1), so MOTHEAD parsing skips the leading NULL name.
+    pub fn id_base(&self) -> u32 {
+        if self.first == 1 { 0 } else { self.first }
+    }
+}
+
+fn rd_u8(d: &[u8], o: usize) -> Result<u8> {
+    d.get(o).copied().ok_or_else(|| anyhow::anyhow!("read past end at {o:#x}"))
+}
+fn rd_u16(d: &[u8], o: usize) -> Result<u16> {
+    if o + 2 > d.len() {
+        bail!("read past end at {o:#x}");
+    }
+    Ok(u16le(d, o))
+}
+fn rd_u32(d: &[u8], o: usize) -> Result<u32> {
+    if o + 4 > d.len() {
+        bail!("read past end at {o:#x}");
+    }
+    Ok(u32le(d, o))
+}
+fn fnum(v: f32) -> Value {
+    if v.is_finite() { json!((v as f64 * 1e6).round() / 1e6) } else { Value::Null }
+}
+
+// ---------------------------------------------------------------------------------
+// Motion names
+// ---------------------------------------------------------------------------------
+
+/// `MOTDAT_MASK_<CHAR>.BIN`: u32 count followed by `count` NUL-terminated names.
+pub fn parse_motion_names(mask: &[u8]) -> Result<Vec<String>> {
+    let n = rd_u32(mask, 0)? as usize;
+    if n > 100_000 {
+        bail!("implausible motion count {n}");
+    }
+    let mut o = 4;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        if o >= mask.len() {
+            bail!("motion name table truncated");
+        }
+        let s = cstr(mask, o);
+        o += s.len() + 1;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// Global motion id to name lookup built from all loaded banks.
+#[derive(Default)]
+pub struct GlobalMotionNames {
+    banks: Vec<(u32, Vec<String>)>,
+}
+
+impl GlobalMotionNames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Register a bank (`first` = first global id, see `MOTION_BANKS`).
+    pub fn add(&mut self, first: u32, names: Vec<String>) {
+        self.banks.push((first, names));
+    }
+    pub fn get(&self, id: u32) -> Option<&str> {
+        for (first, names) in &self.banks {
+            if id >= *first && ((id - first) as usize) < names.len() {
+                return Some(names[(id - first) as usize].as_str());
+            }
+        }
+        None
+    }
+    /// JSON reference `{id, name?}` for a global motion id.
+    pub fn ref_json(&self, id: u32) -> Value {
+        match self.get(id) {
+            Some(n) => json!({"id": id, "name": n}),
+            None => json!({"id": id}),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// MOTHEAD
+// ---------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum F {
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    X32,
+    F32,
+    Motion16,
+    Motion32,
+}
+
+type Layout = (&'static str, usize, &'static [(&'static str, usize, F)]);
+
+/// Setup-list ("list A") record types: name, size, fields. Sizes are the minimum
+/// spacing observed in all 19 MOTHEAD files and agree with the highest offset read by
+/// the handler (jump table VA 0x390858). Player-struct targets are listed in NOTES.md.
+/// Evolution (`smd_tbl` 0x3e8800) inserts `smd_sabaki` at 30, so VF4's 30.. are its 31..
+fn setup_layout(t: u32, evo: bool) -> Layout {
+    use F::*;
+    match (t, evo) {
+        // read by `rcc_sabaki_check` 0x1f7030 (docs/charlogic.md 2.1.2): the attack classes it catches, the catcher's
+        // motion (a type 6 one: a throw) or else the attacker's, by the attack's side, and the catcher's follow request
+        (30, true) => ("sabaki", 12, &[("mask", 0, X32), ("motion_a", 4, Motion16), ("motion_b", 6, Motion16), ("side", 8, U16), ("follow", 10, Motion16)]),
+        // `smd_ringout` 0x1ff2e0: F+0x21c = the direction scaled to f32_0, F+0x220 = f32_4 x the global 0x738470
+        (31, true) => ("ringout", 8, &[("f32_0", 0, F32), ("f32_4", 4, F32)]),
+        (32, true) => ("kao_muke", 2, &[("u8_0", 0, U8)]),
+        (33, true) => ("smooth", 2, &[("x16_0", 0, U16)]),
+        (34, true) => ("ride_on", 4, &[("f32_0", 0, F32)]),
+        // `smd_kabe_damage` 0x1ff200: F+0x300 / 0x302
+        (36, true) => ("kabe_damage", 4, &[("i16_0", 0, I16), ("i16_2", 2, I16)]),
+        (38, true) => ("mc_kind", 2, &[("u16_0", 0, U16)]),
+        (39, true) => ("rot_num", 2, &[("u8_0", 0, I8)]),
+        (35 | 37 | 40, true) => ("evo_no_data", 0, &[]),
+        (t, _) => match t {
+        0 => ("next_motion", 6, &[("motion_a", 0, Motion16), ("motion_b", 2, Motion16), ("motion_c", 4, Motion16)]),
+        1 => ("attack_window", 6, &[("hit_start", 0, U16), ("hit_end", 2, U16), ("recovery_end", 4, I16)]),
+        2 => ("move_params", 24, &[("u8_0", 0, U8), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("f32_8", 8, F32), ("f32_12", 12, F32), ("f32_16", 16, F32), ("f32_20", 20, F32)]),
+        3 => ("attack", 16, &[("attr", 0, U8), ("reaction", 1, U8), ("hit_level", 2, U8), ("u8_3", 3, U8), ("u8_4", 4, U8), ("u8_5", 5, U8), ("damage", 6, I16), ("u16_8", 8, U16), ("angle", 10, I16), ("flags", 12, X32)]),
+        4 => ("frame_windows", 36, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("f32_8", 8, F32), ("f32_12", 12, F32), ("w16", 16, I16), ("w18", 18, I16), ("w20", 20, I16), ("w22", 22, I16), ("w24", 24, I16), ("w26", 26, I16), ("w28", 28, I16), ("w30", 30, I16), ("w32", 32, I16)]),
+        5 => ("nop5", 8, &[("x32_0", 0, X32), ("x32_4", 4, X32)]),
+        6 => ("throw", 14, &[("victim_motion", 0, Motion16), ("damage", 2, I16), ("u16_4", 4, U16), ("i16_6", 6, I16), ("u16_8", 8, U16), ("u16_10", 10, U16), ("i16_12", 12, I16)]),
+        7 => ("thrown", 8, &[("u16_0", 0, U16), ("x16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16)]),
+        8 => ("push", 16, &[("u16_0", 0, U16), ("f32_4", 4, F32), ("f32_8", 8, F32), ("f32_12", 12, F32)]),
+        9 => ("a9", 8, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("f32_4", 4, F32)]),
+        10 => ("link", 12, &[("u32_0", 0, U32), ("u32_4", 4, U32), ("motion", 8, Motion32)]),
+        11 => ("damage_by_distance", 16, &[("damage_a", 0, U8), ("u8_1", 1, U8), ("damage_b", 2, U8), ("u8_3", 3, U8), ("dist_a", 4, F32), ("dist_b", 8, F32), ("dist_c", 12, F32)]),
+        12 => ("a12", 12, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("u8_8", 8, U8), ("u16_10", 10, U16)]),
+        13 => ("attack_flags", 8, &[("flags_a", 0, X32), ("flags_b", 4, X32)]),
+        14 => ("flags14", 4, &[("flags", 0, X32)]),
+        15 => ("a15", 2, &[("u16_0", 0, U16)]),
+        16 => ("a16", 8, &[("u8_0", 0, U8), ("u16_2", 2, U16), ("u8_4", 4, U8), ("u16_6", 6, U16)]),
+        17 => ("a17", 8, &[("x32_0", 0, X32), ("u16_4", 4, U16)]),
+        19 => ("a19", 16, &[]),
+        20 => ("a20", 48, &[]),
+        21 => ("a21", 8, &[("f32_0", 0, F32), ("u16_4", 4, U16)]),
+        22 => ("a22", 2, &[("u16_0", 0, U16)]),
+        23 => ("a23", 2, &[("u16_0", 0, U16)]),
+        24 => ("state_flags_a", 4, &[("flags", 0, X32)]),
+        25 => ("state_flags_b", 4, &[("flags", 0, X32)]),
+        26 => ("a26", 2, &[("u16_0", 0, U16)]),
+        27 => ("a27", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
+        28 => ("a28", 2, &[]),
+        29 => ("a29", 12, &[]),
+        30 => ("a30", 8, &[("f32_0", 0, F32), ("f32_4", 4, F32)]),
+        31 => ("a31", 2, &[("u8_0", 0, U8)]),
+        32 => ("a32", 2, &[("x16_0", 0, U16)]),
+        33 => ("a33", 4, &[("f32_0", 0, F32)]),
+        34 => ("a34", 12, &[]),
+        35 => ("a35", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
+        _ => ("unknown", 4, &[]),
+        },
+    }
+}
+
+/// Frame timeline ("list B") record types. Every record starts with i16 `frame`; the
+/// handler fires once when the motion's current frame reaches it (loop at 0x1903a8).
+fn timeline_layout(t: u32, evo: bool) -> Layout {
+    use F::*;
+    match (t, evo) {
+        // Evolution's `pp_set_mk2` .. `pp_clr_mk4` (pp_tbl 0x3e88b0): set / clear bit `bit` of F+0x24 / 0x28 / 0x2c
+        // (F+0x24 bit 23 = the sabaki window, docs/charlogic.md 2.1.2)
+        (25, true) => ("set_bit_24", 4, &[("bit", 2, U16)]),
+        (26, true) => ("clear_bit_24", 4, &[("bit", 2, U16)]),
+        (27, true) => ("set_bit_28", 4, &[("bit", 2, U16)]),
+        (28, true) => ("clear_bit_28", 4, &[("bit", 2, U16)]),
+        (29, true) => ("set_bit_2c", 4, &[("bit", 2, U16)]),
+        (30, true) => ("clear_bit_2c", 4, &[("bit", 2, U16)]),
+        // `pp_face` 0x1fe090: 1 a 10-frame face (t_kao_01), 2 the face t_kao_02 until a 0 (gameplay/faces.json);
+        // `pp_eye` 0x1fce10: F+0x519 = the byte
+        (14, true) => ("face", 4, &[("face", 2, I16)]),
+        (41, true) => ("eye", 4, &[("eye", 2, U8)]),
+        (t, _) => match t {
+        0 => ("random_branch", 8, &[("modulus", 2, I8), ("threshold", 3, I8), ("motion", 4, Motion32)]),
+        1 => ("sound", 4, &[("sound_id", 2, I16)]),
+        2 => ("sound2", 4, &[("id", 2, I16)]),
+        3 => ("add_762", 4, &[("value", 2, U16)]),
+        4 => ("set_flag_bit", 4, &[("bit", 2, U16)]),
+        5 => ("clear_flag_bit", 4, &[("bit", 2, U16)]),
+        6 => ("toggle_side", 2, &[]),
+        7 => ("set_flags_c00", 2, &[]),
+        8 => ("impulse", 12, &[("angle", 2, I16), ("f32_4", 4, F32), ("f32_8", 8, F32)]),
+        9 => ("sound_rumble", 8, &[("sound_id", 2, I16), ("f32_4", 4, F32)]),
+        10 => ("state47", 4, &[("mode", 2, I16)]),
+        11 => ("b11", 8, &[("u16_2", 2, U16), ("f32_4", 4, F32)]),
+        12 => ("b12", 4, &[("u16_2", 2, U16)]),
+        13 => ("trail", 12, &[("flags", 2, I16), ("f32_4", 4, F32), ("end_frame", 8, U16)]),
+        14 => ("b14", 4, &[("i16_2", 2, I16)]),
+        // `pp_ex_damage` (Evolution 0x1fdf50, pp_tbl 0x3e88b0; VF4 0x190a58): the fighter playing the motion takes
+        // `damage` x (100 + the opponent's percent) / 100 (F+0x23c, added to F+0x244): a throw's hits in its victim motion
+        15 => ("ex_damage", 4, &[("damage", 2, I16)]),
+        23 => ("b23", 32, &[]),
+        39 => ("b39", 20, &[]),
+        24 | 25 => ("b12b", 12, &[]),
+        16 | 18 | 19 | 30 | 32 => ("b8b", 8, &[]),
+        40 | 42 => ("b2b", 2, &[]),
+        _ => ("b4", 4, &[("u16_2", 2, U16)]),
+        },
+    }
+}
+
+fn decode_fields(d: &[u8], o: usize, fields: &[(&str, usize, F)], names: &GlobalMotionNames) -> Result<Map<String, Value>> {
+    let mut m = Map::new();
+    for &(name, off, f) in fields {
+        let p = o + off;
+        let v = match f {
+            F::U8 => json!(rd_u8(d, p)?),
+            F::I8 => json!(rd_u8(d, p)? as i8),
+            F::U16 => json!(rd_u16(d, p)?),
+            F::I16 => json!(rd_u16(d, p)? as i16),
+            F::U32 => json!(rd_u32(d, p)?),
+            F::X32 => json!(format!("{:#010x}", rd_u32(d, p)?)),
+            F::F32 => {
+                rd_u32(d, p)?;
+                fnum(f32le(d, p))
+            }
+            F::Motion16 => {
+                let v = rd_u16(d, p)?;
+                if v == 0xffff || v == 0 { json!(v as i16) } else { names.ref_json(v as u32) }
+            }
+            F::Motion32 => {
+                let v = rd_u32(d, p)?;
+                let id = v & 0xffff;
+                let mut r = names.ref_json(id);
+                if v >> 16 != 0 {
+                    r["high16"] = json!(format!("{:#06x}", v >> 16));
+                }
+                r
+            }
+        };
+        m.insert(name.to_string(), v);
+    }
+    Ok(m)
+}
+
+fn raw_hex(d: &[u8], o: usize, n: usize) -> String {
+    let e = (o + n).min(d.len());
+    d[o.min(e)..e].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Hit level byte of setup type 3 (`attack.hit_level`). Names for 1..3 and 11 are
+/// consistent with the motion names (PU_00 jab = 1, UNDER/SYO_L = 3, DWN/SEK stomp = 11);
+/// the rest are unnamed.
+pub fn hit_level_name(v: u8) -> &'static str {
+    match v {
+        1 => "high",
+        2 => "mid",
+        3 => "low",
+        11 => "down_attack",
+        _ => "other",
+    }
+}
+
+fn read_pair_list(d: &[u8], mut p: usize) -> Result<Vec<(u32, u32)>> {
+    let mut out = Vec::new();
+    loop {
+        let q = rd_u32(d, p)?;
+        if q == 0 {
+            break;
+        }
+        out.push((q, rd_u32(d, p + 4)?));
+        p += 8;
+        if out.len() > 4096 {
+            bail!("event list does not terminate at {p:#x}");
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `MOTHEAD_<BANK>.BIN`.
+///
+/// `names` are the bank's motion names (from MOTDAT_MASK), `first_id` its first global
+/// motion id (`bank_first_id`). `all_names` resolves global ids that appear in records
+/// (pass one that contains at least COMMON and this bank for useful output).
+pub fn parse_mothead(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotionNames) -> Result<Value> {
+    mothead(data, names, first_id, all_names, false)
+}
+
+/// [`parse_mothead`] for Evolution's MOTHEAD files (its setup types 30..40, [`setup_layout`]).
+pub fn parse_mothead_evo(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotionNames) -> Result<Value> {
+    mothead(data, names, first_id, all_names, true)
+}
+
+fn mothead(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotionNames, evo: bool) -> Result<Value> {
+    // Offset table terminated by 0xffffffff.
+    let mut offs = Vec::new();
+    loop {
+        let v = rd_u32(data, offs.len() * 4)?;
+        if v == 0xffff_ffff {
+            break;
+        }
+        offs.push(v as usize);
+        if offs.len() > 20000 {
+            bail!("MOTHEAD offset table not terminated");
+        }
+    }
+    let mut motions = Vec::new();
+    let mut n_attacks = 0;
+    for (i, &o) in offs.iter().enumerate() {
+        if o == 0 {
+            continue;
+        }
+        let name = names.get(i).cloned().unwrap_or_default();
+        let flags0 = rd_u32(data, o)?;
+        let flags1 = rd_u32(data, o + 4)?;
+        let pa = rd_u32(data, o + 8)? as usize;
+        let pb = rd_u32(data, o + 12)? as usize;
+        let pc = rd_u32(data, o + 16)? as usize;
+        let mut m = Map::new();
+        m.insert("index".into(), json!(i));
+        m.insert("global_id".into(), json!(first_id as usize + i));
+        m.insert("name".into(), json!(name));
+        m.insert("offset".into(), json!(o));
+        m.insert("flags".into(), json!(format!("{flags0:#010x}")));
+        m.insert("flags2".into(), json!(format!("{flags1:#010x}")));
+
+        // Summary fields (frame data) pulled from the setup list.
+        let mut summary = Map::new();
+        if pa != 0 {
+            let mut setup = Vec::new();
+            for (q, t) in read_pair_list(data, pa)? {
+                let q = q as usize;
+                let (tn, size, fields) = setup_layout(t, evo);
+                let mut r = Map::new();
+                r.insert("type".into(), json!(t));
+                r.insert("kind".into(), json!(tn));
+                r.insert("offset".into(), json!(q));
+                r.extend(decode_fields(data, q, fields, all_names)?);
+                if fields.is_empty() || matches!(t, 5 | 19 | 20 | 29 | 34) {
+                    r.insert("raw".into(), json!(raw_hex(data, q, size)));
+                }
+                match t {
+                    1 => {
+                        summary.insert("hit_start".into(), r["hit_start"].clone());
+                        summary.insert("hit_end".into(), r["hit_end"].clone());
+                        summary.insert("recovery_end".into(), r["recovery_end"].clone());
+                    }
+                    3 => {
+                        let lvl = rd_u8(data, q + 2)?;
+                        r.insert("hit_level_name".into(), json!(hit_level_name(lvl)));
+                        if !summary.contains_key("damage") {
+                            summary.insert("damage".into(), r["damage"].clone());
+                            summary.insert("hit_level".into(), json!(hit_level_name(lvl)));
+                            summary.insert("hit_level_code".into(), json!(lvl));
+                        }
+                        n_attacks += 1;
+                    }
+                    6 => {
+                        summary.insert("throw_damage".into(), r["damage"].clone());
+                        summary.insert("throw_victim_motion".into(), r["victim_motion"].clone());
+                    }
+                    _ => {}
+                }
+                setup.push(Value::Object(r));
+            }
+            m.insert("setup".into(), Value::Array(setup));
+        }
+        if pb != 0 {
+            let mut tl = Vec::new();
+            for (q, t) in read_pair_list(data, pb)? {
+                let q = q as usize;
+                let (tn, size, fields) = timeline_layout(t, evo);
+                let mut r = Map::new();
+                r.insert("type".into(), json!(t));
+                r.insert("kind".into(), json!(tn));
+                r.insert("frame".into(), json!(rd_u16(data, q)? as i16));
+                r.extend(decode_fields(data, q, fields, all_names)?);
+                if fields.is_empty() || t >= 14 {
+                    r.insert("raw".into(), json!(raw_hex(data, q, size)));
+                }
+                if t == 15 {
+                    let sum = summary.get("ex_damage").and_then(Value::as_i64).unwrap_or(0);
+                    summary.insert("ex_damage".into(), json!(sum + r["damage"].as_i64().unwrap_or(0)));
+                }
+                tl.push(Value::Object(r));
+            }
+            m.insert("timeline".into(), Value::Array(tl));
+        }
+        if pc != 0 {
+            let mut br = Vec::new();
+            for (q, t) in read_pair_list(data, pc)? {
+                let q = q as usize;
+                let a = rd_u32(data, q)?;
+                let b = rd_u32(data, q + 4)?;
+                let c = rd_u32(data, q + 8)?;
+                let mut pl = rd_u32(data, q + 12)? as usize;
+                let mut refs = Vec::new();
+                loop {
+                    let r = rd_u32(data, pl)?;
+                    if r == 0 {
+                        break;
+                    }
+                    let r = r as usize;
+                    // Show the referenced command-pool words; motion-like words resolved.
+                    let mut words = Vec::new();
+                    for k in 0..6 {
+                        if let Ok(w) = rd_u32(data, r + 4 * k) {
+                            words.push(json!(format!("{w:#010x}")));
+                        }
+                    }
+                    refs.push(json!({"offset": r, "words": words}));
+                    pl += 4;
+                    if refs.len() > 1024 {
+                        bail!("branch ref list not terminated");
+                    }
+                }
+                br.push(json!({"param": t, "cond": format!("{a:#010x}"), "mask": format!("{b:#010x}"),
+                    "value": c, "refs": refs}));
+            }
+            m.insert("branches".into(), Value::Array(br));
+        }
+        if !summary.is_empty() {
+            m.insert("frame_data".into(), Value::Object(summary));
+        }
+        motions.push(Value::Object(m));
+    }
+    Ok(json!({
+        "format": "vf4_mothead",
+        "first_global_id": first_id,
+        "offset_table_len": offs.len(),
+        "motion_count": motions.len(),
+        "attack_records": n_attacks,
+        "motions": motions,
+    }))
+}
+
+// ---------------------------------------------------------------------------------
+// CTRL / CTTR bytecode
+// ---------------------------------------------------------------------------------
+
+/// Instruction size and pointer-word indices for opcodes 1..=68, transcribed from the
+/// relocator's handler table at VA 0x516060. Opcodes outside 1..=68 are 4 bytes.
+fn ctrl_op_shape(op: i32) -> (usize, &'static [usize]) {
+    const A: (usize, &[usize]) = (8, &[1]); // 0x198078
+    const B: (usize, &[usize]) = (8, &[]); // 0x19808c
+    const C: (usize, &[usize]) = (4, &[]); // 0x198098
+    const D: (usize, &[usize]) = (12, &[2]); // 0x198038
+    const E: (usize, &[usize]) = (16, &[3]); // 0x198058
+    const G: (usize, &[usize]) = (16, &[1, 2, 3]); // 0x197ff8
+    const T: [(usize, &[usize]); 68] = [
+        A, B, B, C, C, C, C, C, C, A, A, A, C, C, C, B, B, C, A, B, D, B, B, G, C, D, B, B, B, B, B,
+        B, B, B, B, B, C, B, C, C, D, D, C, A, B, B, A, C, B, C, C, B, B, B, B, B, B, C, E, B, B, B,
+        C, C, A, C, C, A,
+    ];
+    match op {
+        1..=68 => T[(op - 1) as usize],
+        73 | 74 => (8, &[]), // docs/ctrl_vm.md: the handlers advance 8 bytes
+        _ => (4, &[]),
+    }
+}
+
+/// Mnemonics from the interpreter handlers (table VA 0x390b58), see docs/ctrl_vm.md section 5.
+pub fn ctrl_op_name(op: i32) -> Option<&'static str> {
+    const N: [&str; 75] = [
+        "end", "follow", "motion", "motion_keep", "pad_eq", "pad_tol", "pad_bit", "pad_nbit", "tap_eq", "tap_bit", "push", "push_pc",
+        "set_follow", "window", "resume_here", "resume_clear", "wait_frame", "req_frame_le", "clear_timed", "goto", "req_acc_eq",
+        "if_acc_eq", "req_acc_ge", "req_acc_le", "branch_dir", "set_floor", "arm_timed", "req_bit", "req_nbit", "req_obit",
+        "req_onbit", "ld", "st", "ld_opp", "st_opp", "req_dist_le", "req_dist_ge", "req_5a", "motion_if_meter", "req_acc_bit",
+        "req_acc_nbit", "if_acc_any", "if_acc_none", "req_held_ge", "if_held_ge", "motion_raw", "motion_on_release",
+        "set_release_follow", "req_throwable", "set_330", "req_dirhold_ge_frame", "req_196_ge", "ld_imm", "add_imm", "req_self_le",
+        "req_self_ge", "req_opp_le", "req_opp_ge", "clr_172", "motion_alt", "motion_if_female", "motion_if_male", "motion_if_char",
+        "escape_count", "mode_gate", "if_held_le", "req_flagsnap", "req_flagsnap2", "if_motion", "req_sticky_bit",
+        "req_toward_opp", "resume_clear2", "cmd_id", "cmd_id_if", "cmd_id_sel",
+    ];
+    usize::try_from(op).ok().and_then(|i| N.get(i)).copied()
+}
+
+/// Parse a `CTRL_*.BIN` / `CTTR_*.BIN` controller script.
+pub fn parse_ctrl(data: &[u8], names: &GlobalMotionNames) -> Result<Value> {
+    let mut bounds = Vec::new();
+    loop {
+        let v = rd_u32(data, bounds.len() * 4)?;
+        if v == 0 {
+            break;
+        }
+        bounds.push(v as usize);
+        if bounds.len() > 64 {
+            bail!("CTRL section table not terminated");
+        }
+    }
+    let null_slot = bounds.len() * 4 + 4; // entries pointing at the pad word after the terminator are unused
+    if bounds.len() < 2 || *bounds.last().unwrap() > data.len() {
+        bail!("bad CTRL section table");
+    }
+    let mut sections = Vec::new();
+    let mut total_unresolved = 0usize;
+    for si in 0..bounds.len() - 1 {
+        let (a, b) = (bounds[si], bounds[si + 1]);
+        let mut entries = Vec::new();
+        for k in 0..7 {
+            let e = rd_u32(data, a + 4 * k)? as usize;
+            entries.push(if e == null_slot { Value::Null } else { json!(e) });
+        }
+        let hdr = rd_u32(data, a + 28)?;
+        // the last `hdr` bytes are entry 6: a pointer table for set_follow in list mode, not code
+        let code_end = if hdr > 0 && (hdr as usize) < b - a - 32 { b - hdr as usize } else { b };
+        let table: Vec<u32> = (code_end..b).step_by(4).map(|o| rd_u32(data, o)).collect::<Result<_>>()?;
+        let mut p = a + 32;
+        let mut code = Vec::new();
+        let mut starts = std::collections::HashSet::new();
+        let mut targets = Vec::new();
+        while p < code_end {
+            let w = rd_u32(data, p)?;
+            let op = (w & 0xff) as u8 as i8 as i32;
+            let (mut sz, ptrs) = ctrl_op_shape(op);
+            sz = sz.min(code_end - p);
+            starts.insert(p);
+            let mut ins = Map::new();
+            ins.insert("off".into(), json!(p));
+            ins.insert("op".into(), json!(op));
+            if let Some(n) = ctrl_op_name(op) {
+                ins.insert("name".into(), json!(n));
+            }
+            let b1 = (w >> 8) & 0xff;
+            let h16 = w >> 16;
+            if w >> 8 != 0 {
+                ins.insert("imm".into(), json!([b1, (w >> 16) & 0xff, w >> 24]));
+            }
+            if (4..=9).contains(&op) {
+                ins.insert("pad_bits".into(), json!(format!("{h16:#06x}")));
+            }
+            let mut args = Vec::new();
+            for k in 1..sz / 4 {
+                let v = rd_u32(data, p + 4 * k)?;
+                if ptrs.contains(&k) {
+                    if v != 0 {
+                        targets.push(v as usize);
+                    }
+                    args.push(json!({"target": v}));
+                } else if (op == 2 || op == 3) && k == 1 {
+                    args.push(names.ref_json(v));
+                } else {
+                    args.push(json!(v));
+                }
+            }
+            if !args.is_empty() {
+                ins.insert("args".into(), Value::Array(args));
+            }
+            code.push(Value::Object(ins));
+            p += sz;
+        }
+        // Targets outside this section are cross-section jumps (seen in extra sections).
+        let unresolved = targets.iter().filter(|t| !starts.contains(t) && **t >= a && **t < b).count();
+        total_unresolved += unresolved;
+        sections.push(json!({
+            "start": a, "end": b, "entries": entries, "header_word": hdr, "follow_table": table,
+            "instruction_count": code.len(), "unaligned_targets": unresolved, "code": code,
+        }));
+    }
+    Ok(json!({"format": "vf4_ctrl", "size": data.len(), "sections": sections,
+        "unaligned_targets": total_unresolved}))
+}
+
+// ---------------------------------------------------------------------------------
+// SMOOTH
+// ---------------------------------------------------------------------------------
+
+/// `SMOOTH_<CHAR>.BIN`: flat array of 4x4 f32 matrices (64 bytes each, translation in
+/// elements 12..14, element 15 = 1). All 14 files hold 276 matrices.
+pub fn parse_smooth(data: &[u8]) -> Result<Value> {
+    if data.len() % 64 != 0 {
+        bail!("SMOOTH size {} not a multiple of 64", data.len());
+    }
+    let mut mats = Vec::new();
+    let mut affine = true;
+    for i in 0..data.len() / 64 {
+        let m: Vec<f32> = (0..16).map(|k| f32le(data, i * 64 + k * 4)).collect();
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+            affine = false;
+        }
+        mats.push(Value::Array(m.into_iter().map(fnum).collect()));
+    }
+    Ok(json!({"format": "vf4_smooth", "count": mats.len(), "all_affine": affine, "matrices": mats}))
+}
+
+// ---------------------------------------------------------------------------------
+// Training: DEMO, CHECKCOMMAND, command lists
+// ---------------------------------------------------------------------------------
+
+/// Table `{u32 id, u32 offset}` terminated by `{0,0}`; returns (id, offset, end).
+fn id_table(data: &[u8]) -> Result<Vec<(u32, usize, usize)>> {
+    let mut ents = Vec::new();
+    let mut o = 0;
+    loop {
+        let id = rd_u32(data, o)?;
+        let off = rd_u32(data, o + 4)? as usize;
+        if id == 0 && off == 0 {
+            break;
+        }
+        if off > data.len() {
+            bail!("table offset {off:#x} out of range");
+        }
+        ents.push((id, off));
+        o += 8;
+        if ents.len() > 4096 {
+            bail!("id table not terminated");
+        }
+    }
+    let mut sorted: Vec<usize> = ents.iter().map(|e| e.1).collect();
+    sorted.push(data.len());
+    sorted.sort();
+    sorted.dedup();
+    Ok(ents
+        .into_iter()
+        .map(|(id, off)| {
+            let end = *sorted.iter().find(|&&x| x > off).unwrap_or(&data.len());
+            (id, off, end)
+        })
+        .collect())
+}
+
+/// Pad bits of DEMO inputs: G=1, P=2, K=4, 6=0x10, 4=0x20, 2=0x40, 8=0x80
+/// (verified against Akira's list: 2P=0x42, 6P=0x12, 3=0x50, K+G=5).
+pub fn pad_notation(bits: u32) -> String {
+    let dir = (bits >> 4) & 0xf;
+    let (f, b, d, u) = (dir & 1 != 0, dir & 2 != 0, dir & 4 != 0, dir & 8 != 0);
+    let mut s = String::new();
+    let num = match (u, d, f, b) {
+        (false, true, false, true) => "1",
+        (false, true, false, false) => "2",
+        (false, true, true, false) => "3",
+        (false, false, false, true) => "4",
+        (false, false, true, false) => "6",
+        (true, false, false, true) => "7",
+        (true, false, false, false) => "8",
+        (true, false, true, false) => "9",
+        (false, false, false, false) => "",
+        _ => "?",
+    };
+    s.push_str(num);
+    let mut btn = Vec::new();
+    if bits & 2 != 0 {
+        btn.push("P");
+    }
+    if bits & 4 != 0 {
+        btn.push("K");
+    }
+    if bits & 1 != 0 {
+        btn.push("G");
+    }
+    s.push_str(&btn.join("+"));
+    if bits & 0xffff_ff08 != 0 {
+        s.push_str(&format!("[{:#x}]", bits & 0xffff_ff08));
+    }
+    if s.is_empty() { "N".into() } else { s }
+}
+
+/// `TRAINING/CMTR_<CHR>.DEMO`: id table, each entry a list of `{u32 pad, u32 frames}`
+/// steps ending with `{0,0}`. `frames` bit 31 is a flag of unknown meaning. Entry id
+/// `0x20 + k` is move `k` of the character's training command list; pass that list
+/// (`moves` array from `parse_training_command_lists`) to attach names.
+pub fn parse_demo(data: &[u8], moves: Option<&Value>) -> Result<Value> {
+    let mut out = Vec::new();
+    for (id, off, end) in id_table(data)? {
+        let mut steps = Vec::new();
+        let mut p = off;
+        while p + 8 <= end {
+            let pad = rd_u32(data, p)?;
+            let fr = rd_u32(data, p + 4)?;
+            if pad == 0 && fr == 0 {
+                break;
+            }
+            let mut s = json!({"pad": pad, "input": pad_notation(pad), "frames": fr & 0x7fff_ffff});
+            if fr & 0x8000_0000 != 0 {
+                s["flag"] = json!(true);
+            }
+            steps.push(s);
+            p += 8;
+        }
+        let mut e = json!({"id": id, "move_index": id as i64 - 0x20, "steps": steps});
+        if let Some(mv) = moves.and_then(|m| m.get((id as usize).wrapping_sub(0x20))) {
+            e["move_name"] = mv["name"].clone();
+            e["command"] = mv["command"].clone();
+        }
+        out.push(e);
+    }
+    Ok(json!({"format": "vf4_cmtr_demo", "entries": out}))
+}
+
+/// `TRAINING/CHECKCOMMAND_<CHR>.BIN`: same id table as the DEMO files; each entry is a
+/// list of u32 words (command-check bytecode, not decoded).
+pub fn parse_checkcommand(data: &[u8]) -> Result<Value> {
+    let mut out = Vec::new();
+    for (id, off, end) in id_table(data)? {
+        let words: Vec<Value> = (off..end).step_by(4).filter(|p| p + 4 <= end).map(|p| json!(u32le(data, p))).collect();
+        out.push(json!({"id": id, "move_index": id as i64 - 0x20, "words": words}));
+    }
+    Ok(json!({"format": "vf4_checkcommand", "entries": out}))
+}
+
+const ELF_DATA_FILE: usize = 0x215000;
+const ELF_DATA_VA: usize = 0x314000;
+/// VA of the 14 per-character command list pointers (followed by 14 end pointers and
+/// 13 u32 entry counts including the terminator).
+const CMDLIST_TABLE_VA: usize = 0x3e2ad0;
+
+fn va_str(elf: &[u8], va: u32) -> Option<String> {
+    let va = va as usize;
+    if va < ELF_DATA_VA {
+        return None;
+    }
+    let o = va - ELF_DATA_VA + ELF_DATA_FILE;
+    if o >= elf.len() {
+        return None;
+    }
+    Some(cstr(elf, o))
+}
+
+/// Strip `<CMD_x>` and other markup: `<CMD_PP6P>` -> `PP6P`, `<KNG_E>` dropped.
+pub fn plain_command(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else { break };
+        let tag = &rest[i + 1..i + j];
+        if let Some(c) = tag.strip_prefix("CMD_") {
+            out.push_str(c.trim());
+        } else if tag == "BR" {
+            out.push(' ');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Training-mode command lists from the executable (`SLUS_203.23`): 14 slots indexed by
+/// character id (`CHAR_IDS`), each a list of `{name ptr, command ptr}` ending in a null
+/// pair. Dural's slot is empty.
+pub fn parse_training_command_lists(elf: &[u8]) -> Result<Value> {
+    let t = CMDLIST_TABLE_VA - ELF_DATA_VA + ELF_DATA_FILE;
+    let mut chars = Vec::new();
+    for ci in 0..14 {
+        let start = rd_u32(elf, t + 4 * ci)? as usize;
+        let mut moves = Vec::new();
+        if start >= ELF_DATA_VA {
+            let mut o = start - ELF_DATA_VA + ELF_DATA_FILE;
+            loop {
+                let a = rd_u32(elf, o)?;
+                let b = rd_u32(elf, o + 4)?;
+                if a == 0 {
+                    break;
+                }
+                let name = va_str(elf, a).unwrap_or_default();
+                let cmd = va_str(elf, b).unwrap_or_default();
+                moves.push(json!({"index": moves.len(), "demo_id": 0x20 + moves.len(),
+                    "name": name, "command": cmd, "command_plain": plain_command(&cmd)}));
+                o += 8;
+                if moves.len() > 1000 {
+                    bail!("command list {ci} not terminated");
+                }
+            }
+        }
+        chars.push(json!({"char_id": ci, "character": CHAR_IDS[ci], "moves": moves}));
+    }
+    Ok(json!({"format": "vf4_training_command_lists", "characters": chars}))
+}
+
+/// Hit reaction tables from the executable (docs/fight_rules.md section 5): 67 pointers at VA
+/// 0x386fe0 (indexed by attack flags & 0x7f), each table 20 groups x 4 columns of s32 COMMON motion
+/// ids. Group order: guard stand/crouch, guard-crush stand/crouch, stagger guard stand/crouch,
+/// normal stand/crouch, counter stand/crouch, special stand/crouch, knockdown stand/crouch,
+/// knockdown counter stand/crouch, hit while lying, airborne, KO, KO (counter or lying).
+/// Columns: side A, side B, back A, back B. Also the special-state sets used by the same code.
+pub fn parse_reaction_tables(elf: &[u8], names: &GlobalMotionNames, version: crate::version::Version) -> Result<Value> {
+    let a = version.addrs();
+    let rd = |va: usize| rd_u32(elf, va.checked_sub(a.base).ok_or_else(|| anyhow::anyhow!("va {va:#x}"))?);
+    let mut used = std::collections::BTreeMap::new();
+    let mut name = |id: i64| {
+        if id >= 0 && id < 0x10000 {
+            if let Some(n) = names.get(id as u32) {
+                used.insert(id, n.to_string());
+            }
+        }
+    };
+    let mut tables = Vec::new();
+    for t in 0..a.reaction_count {
+        let p = rd(a.reactions + 4 * t)? as usize;
+        let mut groups = Vec::new();
+        for g in 0..20 {
+            let mut cols = Vec::new();
+            for c in 0..4 {
+                let id = rd(p + (g * 4 + c) * 4)? as i32 as i64;
+                name(id);
+                cols.push(id);
+            }
+            groups.push(cols);
+        }
+        tables.push(json!({"index": t, "va": format!("{p:#x}"), "groups": groups}));
+    }
+    let mut set = |va: usize, n: usize| -> Result<Vec<i64>> {
+        let v: Vec<i64> = (0..n).map(|i| rd(va + 4 * i).map(|x| x as i32 as i64)).collect::<Result<_>>()?;
+        for &id in &v {
+            name(id);
+        }
+        Ok(v)
+    };
+    let mut specials = Map::new();
+    for &(k, va) in a.reaction_specials {
+        specials.insert(k.to_string(), json!(set(va, 4)?));
+    }
+    let names_v: Map<String, Value> = used.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    Ok(json!({"format": "vf4_reaction_tables",
+        "groups": ["guard", "guard_crouch", "crush", "crush_crouch", "stagger_guard", "stagger_guard_crouch", "normal", "normal_crouch",
+                   "counter", "counter_crouch", "special", "special_crouch", "down", "down_crouch", "down_ch", "down_ch_crouch",
+                   "lying", "air", "ko", "ko2"],
+        "columns": ["side_a", "side_b", "back_a", "back_b"],
+        "tables": tables, "specials": specials, "names": names_v}))
+}
+
+/// Per-character basic motion tables (docs/move_input.md): character table VA 0x4c9c30 + id*0xe8,
+/// +0x30 = 0-terminated list of pointers to 92-entry u16 tables (one per command set). They resolve
+/// class-coded motion requests: stand/crouch, guard, walk in 8 directions, dashes, evades, jumps, rolls.
+pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate::version::Version) -> Result<Value> {
+    let a = version.addrs();
+    #[allow(non_snake_case)]
+    let VA = a.base;
+    const ROLES: [&str; 43] = [
+        "stand", "crouch", "stand->crouch", "crouch->stand", "guard", "guard start", "guard end", "crouch guard",
+        "crouch guard start", "crouch guard end", "guard stand->crouch", "guard crouch->stand", "guard turn", "crouch guard turn",
+        "walk F", "walk DF", "walk UF", "walk D", "walk U", "walk B", "walk DB", "walk UB", "dash F", "dash D", "dash U", "dash B",
+        "evade D", "evade U", "evade fail D", "evade B-D", "evade fail U", "evade B-U", "crouch dash F", "crouch dash F alt",
+        "crouch dash (from crouch)", "crouch dash alt", "crouch dash B", "crouch dash B (from crouch)", "run", "jump", "small jump",
+        "back roll", "turn around",
+    ];
+    let mut chars = Vec::new();
+    let mut used = std::collections::BTreeMap::new();
+    for (cid, cname) in a.char_ids.iter().enumerate() {
+        let mut lp = rd_u32(elf, a.char_records + 0x30 + cid * a.char_record_size - VA)? as usize;
+        let mut tables = Vec::new();
+        while lp >= VA && tables.len() < 8 {
+            let t = rd_u32(elf, lp - VA)? as usize;
+            if t < VA {
+                break;
+            }
+            let ids: Vec<u32> = (0..92).map(|i| rd_u16(elf, t - VA + 2 * i).map(|v| v as u32)).collect::<Result<_>>()?;
+            for &id in &ids {
+                if let Some(n) = names.get(id) {
+                    used.insert(id, n.to_string());
+                }
+            }
+            tables.push(ids);
+            lp += 4;
+        }
+        chars.push(json!({"char_id": cid, "character": cname, "tables": tables}));
+    }
+    let names_v: Map<String, Value> = used.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    Ok(json!({"format": "vf4_basic_motions", "roles": ROLES.to_vec(), "characters": chars, "names": names_v}))
+}
+
+/// Arcade CPU opponent data (the "ENEMY" task, docs/cpu_ai.md): difficulty level table, per-level
+/// probabilities and cooldowns, per-character action tables of canned pad sequences, wake-up /
+/// ukemi / throw-escape lists and the fixed sequences the state handlers start. Sequences are
+/// `[pad, frames]` steps (pad 0x10 = toward the opponent, 0x20 away, 0x40 down, 0x80 up, G 1 P 2 K 4).
+pub fn parse_cpu_ai(elf: &[u8]) -> Result<Value> {
+    const VA: usize = 0xFF000;
+    const SENTINEL: u32 = 0x391758;
+    const CH: [&str; 19] = ["akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei",
+        "vanessa", "dural", "id14", "id15", "id16", "id17", "id18"];
+    let u32a = |va: usize| rd_u32(elf, va - VA);
+    let u8a = |va: usize| -> Result<u8> { elf.get(va - VA).copied().ok_or_else(|| anyhow::anyhow!("va {va:#x}")) };
+    let mut seqs: std::collections::BTreeMap<String, Value> = Default::default();
+    let seq = |va: usize, seqs: &mut std::collections::BTreeMap<String, Value>| -> Result<String> {
+        let key = format!("{va:#08x}");
+        if !seqs.contains_key(&key) {
+            let mut steps = Vec::new();
+            for k in 0..26 {
+                let (pad, frames) = (u32a(va + 8 * k)?, u32a(va + 8 * k + 4)?);
+                if frames == 0 {
+                    break;
+                }
+                steps.push(json!([pad, frames]));
+            }
+            seqs.insert(key.clone(), json!({ "steps": steps }));
+        }
+        Ok(key)
+    };
+    let tables = [(0x398bb0, "T0_attack"), (0x398c00, "T1_quick"), (0x398c50, "T2_throw"), (0x398ca0, "T3_vs_crouch_fast"),
+        (0x398cf0, "T4_back_turned"), (0x398d40, "T5_down_attack"), (0x398d90, "T6_vs_stagger"), (0x398de0, "T7_vs_back"),
+        (0x398e30, "T8_vs_crouch"), (0x398e80, "T9_from_crouch")];
+    let mut char_tables = Map::new();
+    for (va, name) in tables {
+        let mut per = Map::new();
+        for (c, cn) in CH.iter().enumerate() {
+            let mut lp = u32a(va + 4 * c)? as usize;
+            let mut l = Vec::new();
+            while lp >= VA && l.len() < 200 {
+                let sp = u32a(lp)?;
+                if sp == SENTINEL || (sp as usize) < VA {
+                    break;
+                }
+                l.push(json!(seq(sp as usize, &mut seqs)?));
+                lp += 4;
+            }
+            per.insert(cn.to_string(), Value::Array(l));
+        }
+        char_tables.insert(name.into(), Value::Object(per));
+    }
+    let plist = |va: usize, n: usize, seqs: &mut std::collections::BTreeMap<String, Value>| -> Result<Value> {
+        let mut v = Vec::new();
+        for i in 0..n {
+            v.push(json!(seq(u32a(va + 4 * i)? as usize, seqs)?));
+        }
+        Ok(Value::Array(v))
+    };
+    let lists = json!({
+        "wakeup": plist(0x3997e8, 8, &mut seqs)?, "ukemi": plist(0x399808, 3, &mut seqs)?, "throw_escape": plist(0x399818, 12, &mut seqs)?,
+    });
+    // fixed sequences started directly by the state handlers
+    let fixed_va = [("idle", 0x391758), ("guard1", 0x3917b8), ("wake_tap", 0x3917c8), ("guard10", 0x3917e0), ("guard7", 0x3917f0),
+        ("kick1", 0x391810), ("tap_f", 0x391830), ("tap_b", 0x391868), ("backdash", 0x3918c0), ("evade_up", 0x3918e0),
+        ("evade_down", 0x391960), ("dP2", 0x391a00), ("crouch_guard7", 0x391a30), ("approach", 0x391a50), ("dash_in", 0x391a70),
+        ("rev_bPK", 0x391ae0), ("rev_dbPK", 0x391af0), ("rev_bPKG_fP", 0x391b10), ("rev_bPKG", 0x391b40),
+        ("evade_down_PKG", 0x391bf0), ("evade_up_PKG", 0x391c18), ("rev_dfPK", 0x392590), ("ufKG", 0x392e50),
+        ("rev_fPK", 0x393db8), ("rev_dPK", 0x393de8)];
+    let mut fixed = Map::new();
+    for (n, va) in fixed_va {
+        fixed.insert(n.into(), json!(seq(va, &mut seqs)?));
+    }
+    const PN: [&str; 11] = ["atk_cooldown", "throw_cooldown", "guard_cooldown", "p_attack", "p_throw", "p_guard", "p_evade",
+        "p_reversal", "evade_counter", "p_stagger_escape", "p_ukemi"];
+    let params = |va: usize| -> Result<Value> {
+        let mut m = Map::new();
+        for i in 0..3 {
+            m.insert(PN[i].into(), json!(rd_u16(elf, va - VA + 2 * i)?));
+        }
+        for i in 0..8 {
+            m.insert(PN[3 + i].into(), json!(u8a(va + 6 + i)?));
+        }
+        Ok(Value::Object(m))
+    };
+    let level_params: Vec<Value> = (0..31).map(|i| params(0x3993c0 + 14 * i)).collect::<Result<_>>()?;
+    let level_table: Vec<Vec<i8>> = (0..5).map(|r| (0..16).map(|c| u8a(0x51b890 + 16 * r + c).map(|b| b as i8)).collect::<Result<_>>()).collect::<Result<_>>()?;
+    let mut down = Map::new();
+    for (c, cn) in CH.iter().enumerate() {
+        let f = |o: usize| -> Result<f64> { Ok(f32::from_bits(u32a(o)?) as f64) };
+        down.insert(cn.to_string(), json!([(f(0x399704 + 12 * c)? * 1e4).round() / 1e4, (f(0x399708 + 12 * c)? * 1e4).round() / 1e4]));
+    }
+    let b5 = |va: usize| -> Result<Vec<u8>> { (0..5).map(|i| u8a(va + i)).collect() };
+    Ok(json!({"format": "vf4_cpu_ai", "characters": CH.to_vec(), "level_table": level_table, "level_params": level_params,
+        "aggressive_p_attack": b5(0x399848)?, "reversal_base": b5(0x51b8e0)?, "down_attack_window": down,
+        "char_tables": char_tables, "lists": lists, "fixed": fixed, "sequences": seqs}))
+}
+
+/// The ELF's `.symtab` data and function symbols as (address, size, name), sorted by address (Evolution's
+/// SLUS_206.16 is not stripped).
+pub fn elf_symbols(elf: &[u8]) -> Result<Vec<(u32, u32, String)>> {
+    let (shoff, shnum) = (rd_u32(elf, 0x20)? as usize, rd_u16(elf, 0x30)? as usize);
+    let sec = |i: usize, f: usize| rd_u32(elf, shoff + 40 * i + f);
+    let mut out = Vec::new();
+    for i in 0..shnum {
+        if sec(i, 4)? != 2 {
+            continue; // SHT_SYMTAB
+        }
+        let (off, size, link) = (sec(i, 16)? as usize, sec(i, 20)? as usize, sec(i, 24)? as usize);
+        let strs = sec(link, 16)? as usize;
+        for s in (off..off + size).step_by(16) {
+            let (name, value, sz, info) = (rd_u32(elf, s)?, rd_u32(elf, s + 4)?, rd_u32(elf, s + 8)?, rd_u8(elf, s + 12)?);
+            if name != 0 && matches!(info & 0xf, 1 | 2) {
+                out.push((value, sz, cstr(elf, strs + name as usize)));
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!("no symbol table");
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Evolution's CPU opponent data (rewritten AI: `cpu_*_mode` / `ent*Mode` 0x2d1010..0x2e1e90, RE.md): every data
+/// object between `CM_no_act` and `CPU_FORWARD_DIST` (+ `emy_land_time_tbl`) by its symbol name. `CM_*` are pad
+/// sequences, VF4's `[pad, frames]` steps ending at frames 0 (G 1, P 2, K 4, toward 0x10, away 0x20, down 0x40,
+/// up 0x80); other objects are u32 words, a word pointing at an object's start given as its name. The tables are
+/// indexed by character id (`characters`); e.g. `cpu_chara_nrm_tbl` -> `cpu_akira_tbl` -> `CM_P_DP`, ...
+pub fn parse_cpu_ai_evo(elf: &[u8]) -> Result<Value> {
+    const CH: [&str; 16] = ["akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei",
+        "vanessa", "dural", "goh", "brad"];
+    let syms = elf_symbols(elf)?;
+    let at = |n: &str| syms.iter().find(|s| s.2 == n).map(|s| s.0).ok_or_else(|| anyhow::anyhow!("no symbol {n}"));
+    let (lo, hi) = (at("CM_no_act")?, at("CPU_FORWARD_DIST")? + 8);
+    let extra = at("emy_land_time_tbl")?;
+    let mut out = Map::new();
+    for (a, name, words, w) in named_objects(elf, &syms, |s| (lo..hi).contains(&s.0) || s.0 == extra)? {
+        let v = if name.starts_with("CM_") {
+            json!({"va": a, "steps": words.chunks_exact(2).take_while(|p| p[1] != 0).map(|p| json!([p[0], p[1]])).collect::<Vec<_>>()})
+        } else {
+            json!({"va": a, "words": w})
+        };
+        out.insert(name.to_string(), v);
+    }
+    Ok(json!({"format": "vf4evo_cpu_ai", "characters": CH.to_vec(), "objects": out}))
+}
+
+/// The data objects `pick` takes (a size from the symbol, else up to the next symbol), each as `(va, name, words,
+/// words for JSON)`: a word pointing at a picked object's start given as its name.
+fn named_objects<'a>(
+    elf: &[u8],
+    syms: &'a [(u32, u32, String)],
+    pick: impl Fn(&(u32, u32, String)) -> bool,
+) -> Result<Vec<(u32, &'a str, Vec<u32>, Vec<Value>)>> {
+    const VA: usize = 0xfff80;
+    let objs: Vec<(u32, u32, &str)> = syms
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| pick(s))
+        .map(|(i, s)| {
+            let next = syms.get(i + 1).map_or(s.0, |n| n.0);
+            (s.0, if s.1 > 0 { s.1 } else { next.saturating_sub(s.0) }, s.2.as_str())
+        })
+        .filter(|o| o.1 > 0 && !o.2.starts_with('@'))
+        .collect();
+    let starts: std::collections::BTreeMap<u32, &str> = objs.iter().map(|o| (o.0, o.2)).collect();
+    objs.iter()
+        .map(|&(a, n, name)| {
+            let words: Vec<u32> = (0..n as usize / 4).map(|k| rd_u32(elf, a as usize + 4 * k - VA)).collect::<Result<_>>()?;
+            let w = words.iter().map(|w| starts.get(w).map_or(json!(w), |s| json!(s))).collect();
+            Ok((a, name, words, w))
+        })
+        .collect()
+}
+
+/// Evolution's mode data (docs/modes_evo.md) by symbol name, as `parse_cpu_ai_evo`'s objects: the costume items
+/// (`item_all`, `item_<costume>_<position><nn>`, the per-character add lists and Quest prize rates `item_rate_*`,
+/// mission prizes), Quest (Kumite) NPCs and tables (`va_npc_*`, `vam_*`, `quest_2_*`, `rank_char_tbl`), Training
+/// (`TrnStage`, `trn_*`, `trial*`, `mission*`) and the main menu (`sMainSel_*`). A word pointing at an object's start
+/// is its name; one pointing at a C string in the executable, `{"str": ...}`.
+pub fn parse_modes_evo(elf: &[u8]) -> Result<Value> {
+    const VA: usize = 0xfff80;
+    const GROUPS: [(&str, &[&str]); 4] = [
+        ("items", &["item_", "itm_", "msn_item", "mission_item_give_tbl", "mission_money_give_tbl", "scramble_prize_item", "opt_fname_"]),
+        ("quest", &["va_npc_data", "va_npc_go_pattern", "npc_name_tbl", "quest_2_", "vam_", "rank_char_tbl", "mission_one_"]),
+        ("training", &["TrnStage", "trn_", "trial", "missionconfig", "mission_title"]),
+        ("menu", &["sMainSel_"]),
+    ];
+    let syms = elf_symbols(elf)?;
+    // (SLUS_206.16: every function lies below 0x3b0000, initialised data up to the main section's end 0x59c880)
+    let data = |s: &(u32, u32, String)| s.0 >= 0x3b_0000 && s.0.saturating_add(s.1) <= 0x59_c880;
+    let string = |w: u32| -> Option<String> {
+        let o = (w as usize).checked_sub(VA).filter(|_| (0x10_0000..0x59_c880).contains(&w))?;
+        let s = elf.get(o..)?.split(|&b| b == 0).next()?;
+        (s.len() >= 2 && s.len() < 64 && s.iter().all(|b| (0x20..0x7f).contains(b))).then(|| String::from_utf8_lossy(s).into_owned())
+    };
+    let mut out = Map::new();
+    for (group, prefixes) in GROUPS {
+        let mut objs = Map::new();
+        for (a, name, words, mut w) in named_objects(elf, &syms, |s| data(s) && prefixes.iter().any(|p| s.2.starts_with(p)))? {
+            for (v, &x) in w.iter_mut().zip(&words) {
+                if v.is_u64() {
+                    if let Some(s) = string(x) {
+                        *v = json!({"str": s});
+                    }
+                }
+            }
+            objs.insert(name.to_string(), json!({"va": a, "words": w}));
+        }
+        out.insert(group.to_string(), Value::Object(objs));
+    }
+    Ok(json!({"format": "vf4evo_modes", "groups": out}))
+}
+
+/// Character id for the 3-letter training file suffix (`AKI`, `SAR`, ...).
+pub fn training_char_id(suffix: &str) -> Option<usize> {
+    const S: [&str; 13] = ["AKI", "SAR", "LAU", "SHU", "JEF", "PAI", "JAC", "KAG", "LIO", "WOL", "AOI", "LEI", "VAN"];
+    S.iter().position(|s| s.eq_ignore_ascii_case(suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn le(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn names_parse() {
+        let mut d = 2u32.to_le_bytes().to_vec();
+        d.extend_from_slice(b"AB\0CD_1\0");
+        assert_eq!(parse_motion_names(&d).unwrap(), vec!["AB", "CD_1"]);
+    }
+
+    #[test]
+    fn mothead_minimal() {
+        // 1 motion: offsets [0x08], -1; struct at 0x08; setup list at 0x1c; records after.
+        let mut w = vec![0u32; 32];
+        w[0] = 0x08;
+        w[1] = 0xffff_ffff;
+        // struct at word 2: flags, flags2, A, B, C
+        w[2] = 0x4001;
+        w[4] = 0x1c; // A list at byte 0x1c = word 7
+        w[5] = 0x30; // B list at word 12
+        w[7] = 0x40; // -> attack window at word 16
+        w[8] = 1;
+        w[9] = 0x48; // -> attack at word 18
+        w[10] = 3;
+        w[11] = 0;
+        w[12] = 0x58; // -> timeline sound at word 22
+        w[13] = 1;
+        w[14] = 0;
+        w[16] = 12 | (14 << 16); // hit 12..14
+        w[17] = 24;
+        w[18] = 0x02 | (0x05 << 8) | (0x01 << 16); // attr 2, reaction 5, high
+        w[19] = 12 << 16; // damage 12
+        w[22] = 11 | (733 << 16);
+        let d = le(&w);
+        let mut g = GlobalMotionNames::new();
+        g.add(0x395, vec!["JAB".into()]);
+        let v = parse_mothead(&d, &["JAB".into()], 0x395, &g).unwrap();
+        let m = &v["motions"][0];
+        assert_eq!(m["frame_data"]["hit_start"], 12);
+        assert_eq!(m["frame_data"]["hit_end"], 14);
+        assert_eq!(m["frame_data"]["damage"], 12);
+        assert_eq!(m["frame_data"]["hit_level"], "high");
+        assert_eq!(m["timeline"][0]["frame"], 11);
+        assert_eq!(m["timeline"][0]["sound_id"], 733);
+    }
+
+    #[test]
+    fn ctrl_minimal() {
+        // sections [0x10, 0x48], 7 entries, header word, code: case(0x15) + motion(2) + goto(0x13)
+        let mut w = vec![0x10, 0x4c, 0, 0];
+        w.extend_from_slice(&[0x30, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 4]);
+        w.extend_from_slice(&[0x15, 2, 0x3c, 2, 0x395, 0x13, 0x30]);
+        let d = le(&w);
+        let mut g = GlobalMotionNames::new();
+        g.add(0x395, vec!["AB_031".into()]);
+        let v = parse_ctrl(&d, &g).unwrap();
+        let s = &v["sections"][0];
+        assert_eq!(s["entries"][0], 0x30);
+        assert!(s["entries"][1].is_null());
+        assert_eq!(s["code"][1]["args"][0]["name"], "AB_031");
+        assert_eq!(v["unaligned_targets"], 0);
+    }
+
+    #[test]
+    fn demo_and_pad() {
+        assert_eq!(pad_notation(0x42), "2P");
+        assert_eq!(pad_notation(0x12), "6P");
+        assert_eq!(pad_notation(0x53), "3P+G");
+        assert_eq!(pad_notation(5), "K+G");
+        let d = le(&[0x20, 0x10, 0, 0, 0x42, 3, 0, 0]);
+        let v = parse_demo(&d, None).unwrap();
+        assert_eq!(v["entries"][0]["steps"][0]["input"], "2P");
+        assert_eq!(v["entries"][0]["steps"][0]["frames"], 3);
+    }
+
+    #[test]
+    fn plain() {
+        assert_eq!(plain_command("<KNG_E>From normal stance <CMD_PK4>"), "From normal stance PK4");
+    }
+
+    /// Runs against the extracted game files when VF4_FS (dir with MOTHEAD_*.BIN etc.)
+    /// and optionally VF4_ELF are set; writes per-character JSON to VF4_CHARLOGIC_OUT.
+    #[test]
+    #[ignore]
+    fn real_files() {
+        let Ok(fs) = std::env::var("VF4_FS") else { return };
+        let fs = std::path::PathBuf::from(fs);
+        let out = std::env::var("VF4_CHARLOGIC_OUT").ok().map(std::path::PathBuf::from);
+        let mut g = GlobalMotionNames::new();
+        let mut bank_names = Vec::new();
+        for b in MOTION_BANKS.iter() {
+            let n = parse_motion_names(&std::fs::read(fs.join(format!("MOTDAT_MASK_{}.BIN", b.key))).unwrap()).unwrap();
+            assert_eq!(n.len() as u32, b.end - b.first, "{}", b.key);
+            g.add(b.id_base(), n.clone());
+            bank_names.push(n);
+        }
+        let lists = std::env::var("VF4_ELF").ok().map(|p| parse_training_command_lists(&std::fs::read(p).unwrap()).unwrap());
+        for (b, n) in MOTION_BANKS.iter().zip(&bank_names) {
+            let d = std::fs::read(fs.join(format!("MOTHEAD_{}.BIN", b.key))).unwrap();
+            let mut v = json!({"bank": b.key});
+            v["mothead"] = parse_mothead(&d, &n[(b.first - b.id_base()) as usize..], b.first, &g).unwrap();
+            if let Some(s) = b.smooth {
+                v["smooth"] = parse_smooth(&std::fs::read(fs.join(format!("SMOOTH_{s}.BIN"))).unwrap()).unwrap();
+            }
+            if let Some(o) = &out {
+                crate::util::write_file(&o.join(format!("mothead_{}.json", b.key.to_lowercase())), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+            }
+        }
+        for e in std::fs::read_dir(&fs).unwrap() {
+            let p = e.unwrap().path();
+            let f = p.file_name().unwrap().to_string_lossy().to_string();
+            if f.starts_with("CTRL_") || f.starts_with("CTTR_") {
+                let v = parse_ctrl(&std::fs::read(&p).unwrap(), &g).unwrap();
+                if let Some(o) = &out {
+                    crate::util::write_file(&o.join(f.to_lowercase().replace(".bin", ".json")), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+                }
+            }
+        }
+        for e in std::fs::read_dir(fs.join("TRAINING")).unwrap() {
+            let p = e.unwrap().path();
+            let f = p.file_name().unwrap().to_string_lossy().to_string();
+            let v = if let Some(sfx) = f.strip_prefix("CMTR_").and_then(|s| s.strip_suffix(".DEMO")) {
+                let moves = training_char_id(sfx).and_then(|c| lists.as_ref().map(|l| l["characters"][c]["moves"].clone()));
+                parse_demo(&std::fs::read(&p).unwrap(), moves.as_ref()).unwrap()
+            } else if f.starts_with("CHECKCOMMAND_") {
+                parse_checkcommand(&std::fs::read(&p).unwrap()).unwrap()
+            } else {
+                continue;
+            };
+            if let Some(o) = &out {
+                crate::util::write_file(&o.join(f.to_lowercase() + ".json"), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+            }
+        }
+        if let (Some(l), Some(o)) = (&lists, &out) {
+            crate::util::write_file(&o.join("training_command_lists.json"), serde_json::to_string_pretty(l).unwrap().as_bytes()).unwrap();
+        }
+    }
+}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VF4 Asset Gallery</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <strong>VF4 Asset Gallery</strong>
+    <span id="meta" class="muted"></span>
+  </div>
+  <input id="search" type="search" placeholder="Search name, path, category..." autocomplete="off">
+  <select id="cat" aria-label="Category"></select>
+</header>
+<nav id="tabs" class="tabs" role="tablist"></nav>
+<main>
+  <div id="summary" class="summary muted"></div>
+  <div id="grid" class="grid"></div>
+  <div id="more" class="more"></div>
+</main>
+
+<dialog id="viewer">
+  <div class="vhead">
+    <div>
+      <div id="vtitle" class="vtitle"></div>
+      <div id="vsub" class="muted small"></div>
+    </div>
+    <div class="vactions">
+      <a id="vdl" class="btn" download>Download</a>
+      <button id="vclose" class="btn" aria-label="Close">Close</button>
+    </div>
+  </div>
+  <div id="vbody" class="vbody"></div>
+</dialog>
+
+<audio id="player" preload="none"></audio>
+<script type="module" src="app.js"></script>
+</body>
+</html>
