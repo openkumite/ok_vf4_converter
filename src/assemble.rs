@@ -61,6 +61,20 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
     }
     // training command lists from the executable
     let elf = game.files.iter().find(|f| f.path.starts_with("SLUS_")).and_then(|f| game.read(f).ok());
+    if game.version == crate::version::Version::EvoUsa {
+        let fences = fightdata::parse_fences_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(&mut items, "fences.json", &fences, "Breakable fences".into(), "stages",
+            "original panel and post placements and broken remnants".into(), "SLUS_206.16".into())?;
+        let facial = fightdata::parse_facial_animation_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(&mut items, "facial_animation.json", &facial, "Facial animation rig".into(), "faces",
+            "33-node face rig and per-costume deformation corrections".into(), "SLUS_206.16".into())?;
+        let cameras = fightdata::parse_cameras_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(&mut items, "cameras.json", &cameras, "Winner cameras".into(), "cameras",
+            "authored eye, target, roll and FOV Hermite curves and per-character victory motion mappings".into(), "SLUS_206.16".into())?;
+        let input = fightdata::parse_input_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(&mut items, "input.json", &input, "Motion branch input".into(), "input",
+            "direction/button conditions and release counters for motion-specific branches".into(), "SLUS_206.16".into())?;
+    }
     // (Evolution: these tables are not located in SLUS_206.16 yet)
     let all = game.version.addrs().all_tables;
     if !all {
@@ -700,8 +714,7 @@ pub fn fighter_faces(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usiz
     let colours = default_colours(game, dir, fdir, ci, code).unwrap_or_default();
     let mut out = vec![];
     for n in 1..4 {
-        let name = format!("t_kao_{n:02}");
-        let objects: Vec<_> = body.objects.iter().filter(|o| o.name == name).cloned().collect();
+        let objects: Vec<_> = body.objects.iter().filter(|o| fighters::face_variant(&o.name) == Some(n)).cloned().collect();
         if objects.is_empty() {
             continue;
         }
@@ -714,6 +727,26 @@ pub fn fighter_faces(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usiz
         out.push((format!("{code}_KAO_{n:02}"), m, t));
     }
     out
+}
+
+/// Authored talking face, with only joints used by the mesh. Its vertices are
+/// already in body bind space; the runtime applies head skinning plus the
+/// facial rig's translation deltas (apply_face_mesh_mat), not a second bind.
+pub fn fighter_talking_face(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usize, code: &str) -> Option<(model::Model, HashMap<u32, gltf::TexRef>)> {
+    let (path, data, mut m) = load_model(game, &format!("{dir}/KAO_{code}"))?;
+    let (mut tex, _, _, bank) = model_textures(&path, &data, &m, banks);
+    recolour(game, &default_colours(game, dir, fdir, ci, code).unwrap_or_default(), &data, bank, banks, &mut tex);
+    let mut used = std::collections::BTreeSet::new();
+    for o in &m.objects {
+        for set in &o.weight_sets { for &(j, w) in set { if w > 0.0 { used.insert(j); } } }
+    }
+    if used.is_empty() { return None; }
+    let map: HashMap<_, _> = used.iter().enumerate().map(|(i, &j)| (j, i as u32)).collect();
+    for o in &mut m.objects {
+        for set in &mut o.weight_sets { for (j, w) in set { *j = if *w > 0.0 { map[j] } else { 0 }; } }
+    }
+    m.joints = used.iter().map(|&i| model::Joint { name: m.joints[i as usize].name.clone(), inv_bind: crate::rig::identity() }).collect();
+    Some((m, tex))
 }
 
 /// A fighter's costume `code` (in `VF4FILES/CH_<dir>`) as the game shows it: body, costume items, hands; with its
@@ -780,10 +813,15 @@ pub fn arena(game: &Game, banks: &Banks, code: &str, stage_prefix: &str) -> Opti
             .map(|c| misc_data::col_to_json(c, code)["floor_height"].as_f64().unwrap_or(4.0) as f32)
             .unwrap_or(4.0);
         let mut reconstructed = None;
+        if code == "UMI" && stage_prefix == "EVOPS2_ST_" {
+            let (obj, tex) = crate::sand::export(game, banks).ok()?;
+            parts.push((model::Model { objects: vec![obj], ..Default::default() }, HashMap::from([(0, tex)])));
+            reconstructed = Some("initial sand surface");
+        }
         if let Some(c) = &col {
             let samples = [[0.0, 0.0], [2.0, 2.0], [-2.0, -1.0], [3.0, -2.5], [-2.5, 3.0]];
             let covered = samples.iter().filter(|[x, z]| covers_point(&parts[0].0, [*x, floor_y, *z], 0.7)).count();
-            if covered <= 1 {
+            if covered <= 1 && reconstructed.is_none() {
                 // Palace (mirror floor), Island (water) and Aquarium (glass): the game draws the
                 // fighting surface at run time; rebuild it from the collision floor polygons
                 let (what, color) = match code {

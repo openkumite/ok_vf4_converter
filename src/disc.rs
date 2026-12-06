@@ -20,6 +20,11 @@ pub struct SectorImage {
 impl SectorImage {
     pub fn open(path: &Path) -> Result<Self> {
         let disc = Disc::open_path(path)?;
+        Self::from_disc(disc)
+    }
+
+    /// An already-opened disc, including a browser worker's random-access stream.
+    pub fn from_disc(disc: Disc) -> Result<Self> {
         let iso = Iso::open(disc.data()?)?;
         Ok(Self { iso: Mutex::new(iso), _disc: disc })
     }
@@ -133,7 +138,7 @@ const CVM_ISO_BASE: u64 = 0x1800;
 impl Game {
     /// A disc image, or a folder holding the disc's files (`SYSTEM.CNF`, `SLUS_*`, `VF4FILES/`, ...).
     pub fn open(path: &Path) -> Result<Self> {
-        let (src, mut files) = if path.is_dir() {
+        let (src, files) = if path.is_dir() {
             let mut files = Vec::new();
             walk_folder(path, path, &mut files)?;
             files.sort_by(|a: &GameFile, b| a.path.cmp(&b.path));
@@ -143,6 +148,17 @@ impl Game {
             let files = image_files(&img)?;
             (Source::Image(img), files)
         };
+        Self::from_source(src, files)
+    }
+
+    /// Read a disc supplied by the host without requiring a filesystem path.
+    pub fn from_disc(disc: Disc) -> Result<Self> {
+        let img = SectorImage::from_disc(disc)?;
+        let files = image_files(&img)?;
+        Self::from_source(Source::Image(img), files)
+    }
+
+    fn from_source(src: Source, mut files: Vec<GameFile>) -> Result<Self> {
         let cnf = files.iter().find(|f| f.path == "SYSTEM.CNF").context("not a PlayStation 2 disc: no SYSTEM.CNF")?;
         let cnf = read_plain(&src, cnf)?;
         let version = Version::from_system_cnf(&cnf)?;

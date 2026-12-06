@@ -378,7 +378,7 @@ pub struct TexRef {
 /// Convert a parsed model to GLB. `textures` maps texture index -> PNG.
 pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) -> Result<Vec<u8>> {
     let mut b = Builder::default();
-    let mut tex_mat: HashMap<(Option<u32>, bool, bool, (bool, bool)), usize> = HashMap::new();
+    let mut tex_mat: HashMap<(Option<u32>, bool, bool, (bool, bool), bool), usize> = HashMap::new();
     let mut tex_idx: HashMap<u32, usize> = HashMap::new();
     let mut tex_var: HashMap<(u32, usize), usize> = HashMap::new();
     let mut scene = vec![];
@@ -462,7 +462,7 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                 .iter()
                 .flat_map(|v| {
                     let c = v.col.unwrap_or([0x80, 0x80, 0x80, 0x80]);
-                    c.map(|x| (x as f32 / 128.0).min(1.0))
+                    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, (c[3] as f32 / 128.0).min(1.0)]
                 })
                 .collect();
             attrs["COLOR_0"] = json!(b.f32s(&col, "VEC4", n, Some(ARRAY_BUFFER), false));
@@ -535,7 +535,10 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                 }
             }
             let add = model.scenery && p.additive;
-            let mat = match tex_mat.get(&(key, p.blend, add, p.clamp)) {
+            // Vertex-coloured scenery uses El3D's normal-light path, which
+            // ignores material. Without COLOR_0 its ambient/diffuse apply.
+            let material_lit = !model.scenery || attrs.get("COLOR_0").is_none();
+            let mat = match tex_mat.get(&(key, p.blend, add, p.clamp, material_lit)) {
                 Some(&m) => m,
                 None => {
                     let mut mj = json!({"name": match key { Some(t) => format!("tex_{t}"), None => "untextured".into() },
@@ -543,11 +546,13 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                         "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.85}});
                     if let Some(t) = key.filter(|t| textures[t].png.is_empty()) {
                         mj["name"] = json!(format!("flat_{t}"));
-                        mj["pbrMetallicRoughness"]["baseColorFactor"] = json!(textures[&t].color);
-                        if !model.scenery && textures[&t].ambient != 1.0 {
+                        if material_lit {
+                            mj["pbrMetallicRoughness"]["baseColorFactor"] = json!(textures[&t].color);
+                        }
+                        if material_lit && textures[&t].ambient != 1.0 {
                             mj["extras"] = json!({"ambient": textures[&t].ambient});
                         }
-                        if textures[&t].color[3] < 1.0 {
+                        if material_lit && textures[&t].color[3] < 1.0 {
                             mj["alphaMode"] = json!("BLEND");
                             mj["pbrMetallicRoughness"]["metallicFactor"] = json!(0.2);
                             mj["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.25);
@@ -558,10 +563,10 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                         let sampler = p.clamp.0 as usize | (p.clamp.1 as usize) << 1;
                         let ti = if sampler == 0 { base } else { *tex_var.entry((t, sampler)).or_insert_with(|| b.texture_variant(base, sampler)) };
                         mj["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": ti});
-                        if !model.scenery && tr.color != [1.0; 4] {
+                        if material_lit && tr.color != [1.0; 4] {
                             mj["pbrMetallicRoughness"]["baseColorFactor"] = json!(tr.color);
                         }
-                        if !model.scenery && tr.ambient != 1.0 {
+                        if material_lit && tr.ambient != 1.0 {
                             mj["extras"] = json!({"ambient": tr.ambient});
                         }
                         // smooth alpha is transparency only when the game blends with it (hair, glass);
@@ -587,7 +592,7 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                         mj["pbrMetallicRoughness"]["baseColorFactor"] = json!([0.75, 0.75, 0.75, 1.0]);
                     }
                     b.materials.push(mj);
-                    tex_mat.insert((key, p.blend, add, p.clamp), b.materials.len() - 1);
+                    tex_mat.insert((key, p.blend, add, p.clamp, material_lit), b.materials.len() - 1);
                     b.materials.len() - 1
                 }
             };
@@ -599,6 +604,12 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
             node["extras"] = json!({"group": g, "flags": obj.flags});
         } else if obj.flags != 0 {
             node["extras"] = json!({"flags": obj.flags});
+        }
+        if obj.verts.iter().any(|v| v.col.is_some()) {
+            // glTF restricts COLOR_0 to [0,1]. Retain PS2 overbright RGB
+            // losslessly and let native readers restore its 128-neutral scale.
+            if node.get("extras").is_none() { node["extras"] = json!({}); }
+            node["extras"]["color_scale"] = json!(255.0 / 128.0);
         }
         if obj_skinned {
             node["skin"] = json!(skin_idx.unwrap());

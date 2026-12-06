@@ -18,14 +18,14 @@
 //! `i` or `f` plus a byte offset are undecoded; see NOTES.md for what is verified.
 
 use crate::util::{cstr, f32le, u16le, u32le};
-use anyhow::{Result, bail};
-use serde_json::{Map, Value, json};
+use anyhow::{bail, Result};
+use serde_json::{json, Map, Value};
 
 /// Character ids used by the engine (order of the per-character tables in the ELF,
 /// e.g. the cttr_*.bin pointers at VA 0x39dd38 and the command lists at VA 0x3e2ad0).
 pub const CHAR_IDS: [&str; 17] = [
-    "Akira", "Sarah", "Lau", "Shun", "Jeffry", "Pai", "Jacky", "Kage", "Lion", "Wolf", "Aoi",
-    "Lei-Fei", "Vanessa", "Dural", "Ayu", "Test", "Sample",
+    "Akira", "Sarah", "Lau", "Shun", "Jeffry", "Pai", "Jacky", "Kage", "Lion", "Wolf", "Aoi", "Lei-Fei", "Vanessa",
+    "Dural", "Ayu", "Test", "Sample",
 ];
 
 /// Motion bank table of the ELF (file 0x416450, VA 0x515450, 16 bytes per entry:
@@ -108,7 +108,11 @@ impl MotionBank {
     /// VFX_TD_NORMAL); the other banks start at `first`. MOTHEAD tables start at `first` (COMMON's
     /// entry 0 is id 1), so MOTHEAD parsing skips the leading NULL name.
     pub fn id_base(&self) -> u32 {
-        if self.first == 1 { 0 } else { self.first }
+        if self.first == 1 {
+            0
+        } else {
+            self.first
+        }
     }
 }
 
@@ -128,7 +132,11 @@ fn rd_u32(d: &[u8], o: usize) -> Result<u32> {
     Ok(u32le(d, o))
 }
 fn fnum(v: f32) -> Value {
-    if v.is_finite() { json!((v as f64 * 1e6).round() / 1e6) } else { Value::Null }
+    if v.is_finite() {
+        json!((v as f64 * 1e6).round() / 1e6)
+    } else {
+        Value::Null
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -213,7 +221,17 @@ fn setup_layout(t: u32, evo: bool) -> Layout {
     match (t, evo) {
         // read by `rcc_sabaki_check` 0x1f7030 (docs/charlogic.md 2.1.2): the attack classes it catches, the catcher's
         // motion (a type 6 one: a throw) or else the attacker's, by the attack's side, and the catcher's follow request
-        (30, true) => ("sabaki", 12, &[("mask", 0, X32), ("motion_a", 4, Motion16), ("motion_b", 6, Motion16), ("side", 8, U16), ("follow", 10, Motion16)]),
+        (30, true) => (
+            "sabaki",
+            12,
+            &[
+                ("mask", 0, X32),
+                ("motion_a", 4, Motion16),
+                ("motion_b", 6, Motion16),
+                ("side", 8, U16),
+                ("follow", 10, Motion16),
+            ],
+        ),
         // `smd_ringout` 0x1ff2e0: F+0x21c = the direction scaled to f32_0, F+0x220 = f32_4 x the global 0x738470
         (31, true) => ("ringout", 8, &[("f32_0", 0, F32), ("f32_4", 4, F32)]),
         (32, true) => ("kao_muke", 2, &[("u8_0", 0, U8)]),
@@ -225,42 +243,125 @@ fn setup_layout(t: u32, evo: bool) -> Layout {
         (39, true) => ("rot_num", 2, &[("u8_0", 0, I8)]),
         (35 | 37 | 40, true) => ("evo_no_data", 0, &[]),
         (t, _) => match t {
-        0 => ("next_motion", 6, &[("motion_a", 0, Motion16), ("motion_b", 2, Motion16), ("motion_c", 4, Motion16)]),
-        1 => ("attack_window", 6, &[("hit_start", 0, U16), ("hit_end", 2, U16), ("recovery_end", 4, I16)]),
-        2 => ("move_params", 24, &[("u8_0", 0, U8), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("f32_8", 8, F32), ("f32_12", 12, F32), ("f32_16", 16, F32), ("f32_20", 20, F32)]),
-        3 => ("attack", 16, &[("attr", 0, U8), ("reaction", 1, U8), ("hit_level", 2, U8), ("u8_3", 3, U8), ("u8_4", 4, U8), ("u8_5", 5, U8), ("damage", 6, I16), ("u16_8", 8, U16), ("angle", 10, I16), ("flags", 12, X32)]),
-        4 => ("frame_windows", 36, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("f32_8", 8, F32), ("f32_12", 12, F32), ("w16", 16, I16), ("w18", 18, I16), ("w20", 20, I16), ("w22", 22, I16), ("w24", 24, I16), ("w26", 26, I16), ("w28", 28, I16), ("w30", 30, I16), ("w32", 32, I16)]),
-        5 => ("nop5", 8, &[("x32_0", 0, X32), ("x32_4", 4, X32)]),
-        6 => ("throw", 14, &[("victim_motion", 0, Motion16), ("damage", 2, I16), ("u16_4", 4, U16), ("i16_6", 6, I16), ("u16_8", 8, U16), ("u16_10", 10, U16), ("i16_12", 12, I16)]),
-        7 => ("thrown", 8, &[("u16_0", 0, U16), ("x16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16)]),
-        8 => ("push", 16, &[("u16_0", 0, U16), ("f32_4", 4, F32), ("f32_8", 8, F32), ("f32_12", 12, F32)]),
-        9 => ("a9", 8, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("f32_4", 4, F32)]),
-        10 => ("link", 12, &[("u32_0", 0, U32), ("u32_4", 4, U32), ("motion", 8, Motion32)]),
-        11 => ("damage_by_distance", 16, &[("damage_a", 0, U8), ("u8_1", 1, U8), ("damage_b", 2, U8), ("u8_3", 3, U8), ("dist_a", 4, F32), ("dist_b", 8, F32), ("dist_c", 12, F32)]),
-        12 => ("a12", 12, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16), ("u8_8", 8, U8), ("u16_10", 10, U16)]),
-        13 => ("attack_flags", 8, &[("flags_a", 0, X32), ("flags_b", 4, X32)]),
-        14 => ("flags14", 4, &[("flags", 0, X32)]),
-        15 => ("a15", 2, &[("u16_0", 0, U16)]),
-        16 => ("a16", 8, &[("u8_0", 0, U8), ("u16_2", 2, U16), ("u8_4", 4, U8), ("u16_6", 6, U16)]),
-        17 => ("a17", 8, &[("x32_0", 0, X32), ("u16_4", 4, U16)]),
-        19 => ("a19", 16, &[]),
-        20 => ("a20", 48, &[]),
-        21 => ("a21", 8, &[("f32_0", 0, F32), ("u16_4", 4, U16)]),
-        22 => ("a22", 2, &[("u16_0", 0, U16)]),
-        23 => ("a23", 2, &[("u16_0", 0, U16)]),
-        24 => ("state_flags_a", 4, &[("flags", 0, X32)]),
-        25 => ("state_flags_b", 4, &[("flags", 0, X32)]),
-        26 => ("a26", 2, &[("u16_0", 0, U16)]),
-        27 => ("a27", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
-        28 => ("a28", 2, &[]),
-        29 => ("a29", 12, &[]),
-        30 => ("a30", 8, &[("f32_0", 0, F32), ("f32_4", 4, F32)]),
-        31 => ("a31", 2, &[("u8_0", 0, U8)]),
-        32 => ("a32", 2, &[("x16_0", 0, U16)]),
-        33 => ("a33", 4, &[("f32_0", 0, F32)]),
-        34 => ("a34", 12, &[]),
-        35 => ("a35", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
-        _ => ("unknown", 4, &[]),
+            0 => ("next_motion", 6, &[("motion_a", 0, Motion16), ("motion_b", 2, Motion16), ("motion_c", 4, Motion16)]),
+            1 => ("attack_window", 6, &[("hit_start", 0, U16), ("hit_end", 2, U16), ("recovery_end", 4, I16)]),
+            2 => (
+                "move_params",
+                24,
+                &[
+                    ("u8_0", 0, U8),
+                    ("u16_2", 2, U16),
+                    ("u16_4", 4, U16),
+                    ("u16_6", 6, U16),
+                    ("f32_8", 8, F32),
+                    ("f32_12", 12, F32),
+                    ("f32_16", 16, F32),
+                    ("f32_20", 20, F32),
+                ],
+            ),
+            3 => (
+                "attack",
+                16,
+                &[
+                    ("attr", 0, U8),
+                    ("reaction", 1, U8),
+                    ("hit_level", 2, U8),
+                    ("u8_3", 3, U8),
+                    ("u8_4", 4, U8),
+                    ("u8_5", 5, U8),
+                    ("damage", 6, I16),
+                    ("u16_8", 8, U16),
+                    ("angle", 10, I16),
+                    ("flags", 12, X32),
+                ],
+            ),
+            4 => (
+                "frame_windows",
+                36,
+                &[
+                    ("u16_0", 0, U16),
+                    ("u16_2", 2, U16),
+                    ("u16_4", 4, U16),
+                    ("u16_6", 6, U16),
+                    ("f32_8", 8, F32),
+                    ("f32_12", 12, F32),
+                    ("w16", 16, I16),
+                    ("w18", 18, I16),
+                    ("w20", 20, I16),
+                    ("w22", 22, I16),
+                    ("w24", 24, I16),
+                    ("w26", 26, I16),
+                    ("w28", 28, I16),
+                    ("w30", 30, I16),
+                    ("w32", 32, I16),
+                ],
+            ),
+            5 => ("nop5", 8, &[("x32_0", 0, X32), ("x32_4", 4, X32)]),
+            6 => (
+                "throw",
+                14,
+                &[
+                    ("victim_motion", 0, Motion16),
+                    ("damage", 2, I16),
+                    ("u16_4", 4, U16),
+                    ("i16_6", 6, I16),
+                    ("u16_8", 8, U16),
+                    ("u16_10", 10, U16),
+                    ("i16_12", 12, I16),
+                ],
+            ),
+            7 => ("thrown", 8, &[("u16_0", 0, U16), ("x16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16)]),
+            8 => ("push", 16, &[("u16_0", 0, U16), ("f32_4", 4, F32), ("f32_8", 8, F32), ("f32_12", 12, F32)]),
+            9 => ("a9", 8, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("f32_4", 4, F32)]),
+            10 => ("link", 12, &[("u32_0", 0, U32), ("u32_4", 4, U32), ("motion", 8, Motion32)]),
+            11 => (
+                "damage_by_distance",
+                16,
+                &[
+                    ("damage_a", 0, U8),
+                    ("u8_1", 1, U8),
+                    ("damage_b", 2, U8),
+                    ("u8_3", 3, U8),
+                    ("dist_a", 4, F32),
+                    ("dist_b", 8, F32),
+                    ("dist_c", 12, F32),
+                ],
+            ),
+            12 => (
+                "a12",
+                12,
+                &[
+                    ("u16_0", 0, U16),
+                    ("u16_2", 2, U16),
+                    ("u16_4", 4, U16),
+                    ("u16_6", 6, U16),
+                    ("u8_8", 8, U8),
+                    ("u16_10", 10, U16),
+                ],
+            ),
+            13 => ("attack_flags", 8, &[("flags_a", 0, X32), ("flags_b", 4, X32)]),
+            14 => ("flags14", 4, &[("flags", 0, X32)]),
+            15 => ("a15", 2, &[("u16_0", 0, U16)]),
+            16 => ("a16", 8, &[("u8_0", 0, U8), ("u16_2", 2, U16), ("u8_4", 4, U8), ("u16_6", 6, U16)]),
+            17 => ("a17", 8, &[("x32_0", 0, X32), ("u16_4", 4, U16)]),
+            19 => ("a19", 16, &[]),
+            20 => ("a20", 48, &[]),
+            21 => ("a21", 8, &[("f32_0", 0, F32), ("u16_4", 4, U16)]),
+            22 => ("a22", 2, &[("u16_0", 0, U16)]),
+            23 => ("a23", 2, &[("u16_0", 0, U16)]),
+            24 => ("state_flags_a", 4, &[("flags", 0, X32)]),
+            25 => ("state_flags_b", 4, &[("flags", 0, X32)]),
+            26 => ("a26", 2, &[("u16_0", 0, U16)]),
+            27 => ("a27", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
+            28 => ("a28", 2, &[]),
+            29 => ("a29", 12, &[]),
+            30 => ("a30", 8, &[("f32_0", 0, F32), ("f32_4", 4, F32)]),
+            31 => ("a31", 2, &[("u8_0", 0, U8)]),
+            32 => ("a32", 2, &[("x16_0", 0, U16)]),
+            33 => ("a33", 4, &[("f32_0", 0, F32)]),
+            34 => ("a34", 12, &[]),
+            35 => ("a35", 4, &[("u16_0", 0, U16), ("u16_2", 2, U16)]),
+            _ => ("unknown", 4, &[]),
         },
     }
 }
@@ -282,36 +383,43 @@ fn timeline_layout(t: u32, evo: bool) -> Layout {
         // `pp_eye` 0x1fce10: F+0x519 = the byte
         (14, true) => ("face", 4, &[("face", 2, I16)]),
         (41, true) => ("eye", 4, &[("eye", 2, U8)]),
+        // pp_fall 0x1fd070: lower the anchor until the authored end frame.
+        (38, true) => ("fall", 4, &[("end_frame", 2, I16)]),
         (t, _) => match t {
-        0 => ("random_branch", 8, &[("modulus", 2, I8), ("threshold", 3, I8), ("motion", 4, Motion32)]),
-        1 => ("sound", 4, &[("sound_id", 2, I16)]),
-        2 => ("sound2", 4, &[("id", 2, I16)]),
-        3 => ("add_762", 4, &[("value", 2, U16)]),
-        4 => ("set_flag_bit", 4, &[("bit", 2, U16)]),
-        5 => ("clear_flag_bit", 4, &[("bit", 2, U16)]),
-        6 => ("toggle_side", 2, &[]),
-        7 => ("set_flags_c00", 2, &[]),
-        8 => ("impulse", 12, &[("angle", 2, I16), ("f32_4", 4, F32), ("f32_8", 8, F32)]),
-        9 => ("sound_rumble", 8, &[("sound_id", 2, I16), ("f32_4", 4, F32)]),
-        10 => ("state47", 4, &[("mode", 2, I16)]),
-        11 => ("b11", 8, &[("u16_2", 2, U16), ("f32_4", 4, F32)]),
-        12 => ("b12", 4, &[("u16_2", 2, U16)]),
-        13 => ("trail", 12, &[("flags", 2, I16), ("f32_4", 4, F32), ("end_frame", 8, U16)]),
-        14 => ("b14", 4, &[("i16_2", 2, I16)]),
-        // `pp_ex_damage` (Evolution 0x1fdf50, pp_tbl 0x3e88b0; VF4 0x190a58): the fighter playing the motion takes
-        // `damage` x (100 + the opponent's percent) / 100 (F+0x23c, added to F+0x244): a throw's hits in its victim motion
-        15 => ("ex_damage", 4, &[("damage", 2, I16)]),
-        23 => ("b23", 32, &[]),
-        39 => ("b39", 20, &[]),
-        24 | 25 => ("b12b", 12, &[]),
-        16 | 18 | 19 | 30 | 32 => ("b8b", 8, &[]),
-        40 | 42 => ("b2b", 2, &[]),
-        _ => ("b4", 4, &[("u16_2", 2, U16)]),
+            0 => ("random_branch", 8, &[("modulus", 2, I8), ("threshold", 3, I8), ("motion", 4, Motion32)]),
+            1 => ("sound", 4, &[("sound_id", 2, I16)]),
+            2 => ("sound2", 4, &[("id", 2, I16)]),
+            3 => ("add_762", 4, &[("value", 2, U16)]),
+            4 => ("set_flag_bit", 4, &[("bit", 2, U16)]),
+            5 => ("clear_flag_bit", 4, &[("bit", 2, U16)]),
+            6 => ("toggle_side", 2, &[]),
+            7 => ("set_flags_c00", 2, &[]),
+            8 => ("impulse", 12, &[("angle", 2, I16), ("f32_4", 4, F32), ("f32_8", 8, F32)]),
+            9 => ("sound_rumble", 8, &[("sound_id", 2, I16), ("f32_4", 4, F32)]),
+            10 => ("state47", 4, &[("mode", 2, I16)]),
+            11 => ("b11", 8, &[("u16_2", 2, U16), ("f32_4", 4, F32)]),
+            12 => ("b12", 4, &[("u16_2", 2, U16)]),
+            13 => ("trail", 12, &[("flags", 2, I16), ("f32_4", 4, F32), ("end_frame", 8, U16)]),
+            14 => ("b14", 4, &[("i16_2", 2, I16)]),
+            // `pp_ex_damage` (Evolution 0x1fdf50, pp_tbl 0x3e88b0; VF4 0x190a58): the fighter playing the motion takes
+            // `damage` x (100 + the opponent's percent) / 100 (F+0x23c, added to F+0x244): a throw's hits in its victim motion
+            15 => ("ex_damage", 4, &[("damage", 2, I16)]),
+            23 => ("b23", 32, &[]),
+            39 => ("b39", 20, &[]),
+            24 | 25 => ("b12b", 12, &[]),
+            16 | 18 | 19 | 30 | 32 => ("b8b", 8, &[]),
+            40 | 42 => ("b2b", 2, &[]),
+            _ => ("b4", 4, &[("u16_2", 2, U16)]),
         },
     }
 }
 
-fn decode_fields(d: &[u8], o: usize, fields: &[(&str, usize, F)], names: &GlobalMotionNames) -> Result<Map<String, Value>> {
+fn decode_fields(
+    d: &[u8],
+    o: usize,
+    fields: &[(&str, usize, F)],
+    names: &GlobalMotionNames,
+) -> Result<Map<String, Value>> {
     let mut m = Map::new();
     for &(name, off, f) in fields {
         let p = o + off;
@@ -328,7 +436,11 @@ fn decode_fields(d: &[u8], o: usize, fields: &[(&str, usize, F)], names: &Global
             }
             F::Motion16 => {
                 let v = rd_u16(d, p)?;
-                if v == 0xffff || v == 0 { json!(v as i16) } else { names.ref_json(v as u32) }
+                if v == 0xffff || v == 0 {
+                    json!(v as i16)
+                } else {
+                    names.ref_json(v as u32)
+                }
             }
             F::Motion32 => {
                 let v = rd_u32(d, p)?;
@@ -550,9 +662,8 @@ fn ctrl_op_shape(op: i32) -> (usize, &'static [usize]) {
     const E: (usize, &[usize]) = (16, &[3]); // 0x198058
     const G: (usize, &[usize]) = (16, &[1, 2, 3]); // 0x197ff8
     const T: [(usize, &[usize]); 68] = [
-        A, B, B, C, C, C, C, C, C, A, A, A, C, C, C, B, B, C, A, B, D, B, B, G, C, D, B, B, B, B, B,
-        B, B, B, B, B, C, B, C, C, D, D, C, A, B, B, A, C, B, C, C, B, B, B, B, B, B, C, E, B, B, B,
-        C, C, A, C, C, A,
+        A, B, B, C, C, C, C, C, C, A, A, A, C, C, C, B, B, C, A, B, D, B, B, G, C, D, B, B, B, B, B, B, B, B, B, B, C,
+        B, C, C, D, D, C, A, B, B, A, C, B, C, C, B, B, B, B, B, B, C, E, B, B, B, C, C, A, C, C, A,
     ];
     match op {
         1..=68 => T[(op - 1) as usize],
@@ -564,15 +675,81 @@ fn ctrl_op_shape(op: i32) -> (usize, &'static [usize]) {
 /// Mnemonics from the interpreter handlers (table VA 0x390b58), see docs/ctrl_vm.md section 5.
 pub fn ctrl_op_name(op: i32) -> Option<&'static str> {
     const N: [&str; 75] = [
-        "end", "follow", "motion", "motion_keep", "pad_eq", "pad_tol", "pad_bit", "pad_nbit", "tap_eq", "tap_bit", "push", "push_pc",
-        "set_follow", "window", "resume_here", "resume_clear", "wait_frame", "req_frame_le", "clear_timed", "goto", "req_acc_eq",
-        "if_acc_eq", "req_acc_ge", "req_acc_le", "branch_dir", "set_floor", "arm_timed", "req_bit", "req_nbit", "req_obit",
-        "req_onbit", "ld", "st", "ld_opp", "st_opp", "req_dist_le", "req_dist_ge", "req_5a", "motion_if_meter", "req_acc_bit",
-        "req_acc_nbit", "if_acc_any", "if_acc_none", "req_held_ge", "if_held_ge", "motion_raw", "motion_on_release",
-        "set_release_follow", "req_throwable", "set_330", "req_dirhold_ge_frame", "req_196_ge", "ld_imm", "add_imm", "req_self_le",
-        "req_self_ge", "req_opp_le", "req_opp_ge", "clr_172", "motion_alt", "motion_if_female", "motion_if_male", "motion_if_char",
-        "escape_count", "mode_gate", "if_held_le", "req_flagsnap", "req_flagsnap2", "if_motion", "req_sticky_bit",
-        "req_toward_opp", "resume_clear2", "cmd_id", "cmd_id_if", "cmd_id_sel",
+        "end",
+        "follow",
+        "motion",
+        "motion_keep",
+        "pad_eq",
+        "pad_tol",
+        "pad_bit",
+        "pad_nbit",
+        "tap_eq",
+        "tap_bit",
+        "push",
+        "push_pc",
+        "set_follow",
+        "window",
+        "resume_here",
+        "resume_clear",
+        "wait_frame",
+        "req_frame_le",
+        "clear_timed",
+        "goto",
+        "req_acc_eq",
+        "if_acc_eq",
+        "req_acc_ge",
+        "req_acc_le",
+        "branch_dir",
+        "set_floor",
+        "arm_timed",
+        "req_bit",
+        "req_nbit",
+        "req_obit",
+        "req_onbit",
+        "ld",
+        "st",
+        "ld_opp",
+        "st_opp",
+        "req_dist_le",
+        "req_dist_ge",
+        "req_5a",
+        "motion_if_meter",
+        "req_acc_bit",
+        "req_acc_nbit",
+        "if_acc_any",
+        "if_acc_none",
+        "req_held_ge",
+        "if_held_ge",
+        "motion_raw",
+        "motion_on_release",
+        "set_release_follow",
+        "req_throwable",
+        "set_330",
+        "req_dirhold_ge_frame",
+        "req_196_ge",
+        "ld_imm",
+        "add_imm",
+        "req_self_le",
+        "req_self_ge",
+        "req_opp_le",
+        "req_opp_ge",
+        "clr_172",
+        "motion_alt",
+        "motion_if_female",
+        "motion_if_male",
+        "motion_if_char",
+        "escape_count",
+        "mode_gate",
+        "if_held_le",
+        "req_flagsnap",
+        "req_flagsnap2",
+        "if_motion",
+        "req_sticky_bit",
+        "req_toward_opp",
+        "resume_clear2",
+        "cmd_id",
+        "cmd_id_if",
+        "cmd_id_sel",
     ];
     usize::try_from(op).ok().and_then(|i| N.get(i)).copied()
 }
@@ -754,7 +931,11 @@ pub fn pad_notation(bits: u32) -> String {
     if bits & 0xffff_ff08 != 0 {
         s.push_str(&format!("[{:#x}]", bits & 0xffff_ff08));
     }
-    if s.is_empty() { "N".into() } else { s }
+    if s.is_empty() {
+        "N".into()
+    } else {
+        s
+    }
 }
 
 /// `TRAINING/CMTR_<CHR>.DEMO`: id table, each entry a list of `{u32 pad, u32 frames}`
@@ -929,12 +1110,49 @@ pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate
     #[allow(non_snake_case)]
     let VA = a.base;
     const ROLES: [&str; 43] = [
-        "stand", "crouch", "stand->crouch", "crouch->stand", "guard", "guard start", "guard end", "crouch guard",
-        "crouch guard start", "crouch guard end", "guard stand->crouch", "guard crouch->stand", "guard turn", "crouch guard turn",
-        "walk F", "walk DF", "walk UF", "walk D", "walk U", "walk B", "walk DB", "walk UB", "dash F", "dash D", "dash U", "dash B",
-        "evade D", "evade U", "evade fail D", "evade B-D", "evade fail U", "evade B-U", "crouch dash F", "crouch dash F alt",
-        "crouch dash (from crouch)", "crouch dash alt", "crouch dash B", "crouch dash B (from crouch)", "run", "jump", "small jump",
-        "back roll", "turn around",
+        "stand",
+        "crouch",
+        "stand->crouch",
+        "crouch->stand",
+        "guard",
+        "guard start",
+        "guard end",
+        "crouch guard",
+        "crouch guard start",
+        "crouch guard end",
+        "guard stand->crouch",
+        "guard crouch->stand",
+        "guard turn",
+        "crouch guard turn",
+        "walk F",
+        "walk DF",
+        "walk UF",
+        "walk D",
+        "walk U",
+        "walk B",
+        "walk DB",
+        "walk UB",
+        "dash F",
+        "dash D",
+        "dash U",
+        "dash B",
+        "evade D",
+        "evade U",
+        "evade fail D",
+        "evade B-D",
+        "evade fail U",
+        "evade B-U",
+        "crouch dash F",
+        "crouch dash F alt",
+        "crouch dash (from crouch)",
+        "crouch dash alt",
+        "crouch dash B",
+        "crouch dash B (from crouch)",
+        "run",
+        "jump",
+        "small jump",
+        "back roll",
+        "turn around",
     ];
     let mut chars = Vec::new();
     let mut used = std::collections::BTreeMap::new();
@@ -946,7 +1164,8 @@ pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate
             if t < VA {
                 break;
             }
-            let ids: Vec<u32> = (0..92).map(|i| rd_u16(elf, t - VA + 2 * i).map(|v| v as u32)).collect::<Result<_>>()?;
+            let ids: Vec<u32> =
+                (0..92).map(|i| rd_u16(elf, t - VA + 2 * i).map(|v| v as u32)).collect::<Result<_>>()?;
             for &id in &ids {
                 if let Some(n) = names.get(id) {
                     used.insert(id, n.to_string());
@@ -968,8 +1187,10 @@ pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate
 pub fn parse_cpu_ai(elf: &[u8]) -> Result<Value> {
     const VA: usize = 0xFF000;
     const SENTINEL: u32 = 0x391758;
-    const CH: [&str; 19] = ["akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei",
-        "vanessa", "dural", "id14", "id15", "id16", "id17", "id18"];
+    const CH: [&str; 19] = [
+        "akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei", "vanessa",
+        "dural", "id14", "id15", "id16", "id17", "id18",
+    ];
     let u32a = |va: usize| rd_u32(elf, va - VA);
     let u8a = |va: usize| -> Result<u8> { elf.get(va - VA).copied().ok_or_else(|| anyhow::anyhow!("va {va:#x}")) };
     let mut seqs: std::collections::BTreeMap<String, Value> = Default::default();
@@ -988,9 +1209,18 @@ pub fn parse_cpu_ai(elf: &[u8]) -> Result<Value> {
         }
         Ok(key)
     };
-    let tables = [(0x398bb0, "T0_attack"), (0x398c00, "T1_quick"), (0x398c50, "T2_throw"), (0x398ca0, "T3_vs_crouch_fast"),
-        (0x398cf0, "T4_back_turned"), (0x398d40, "T5_down_attack"), (0x398d90, "T6_vs_stagger"), (0x398de0, "T7_vs_back"),
-        (0x398e30, "T8_vs_crouch"), (0x398e80, "T9_from_crouch")];
+    let tables = [
+        (0x398bb0, "T0_attack"),
+        (0x398c00, "T1_quick"),
+        (0x398c50, "T2_throw"),
+        (0x398ca0, "T3_vs_crouch_fast"),
+        (0x398cf0, "T4_back_turned"),
+        (0x398d40, "T5_down_attack"),
+        (0x398d90, "T6_vs_stagger"),
+        (0x398de0, "T7_vs_back"),
+        (0x398e30, "T8_vs_crouch"),
+        (0x398e80, "T9_from_crouch"),
+    ];
     let mut char_tables = Map::new();
     for (va, name) in tables {
         let mut per = Map::new();
@@ -1020,18 +1250,50 @@ pub fn parse_cpu_ai(elf: &[u8]) -> Result<Value> {
         "wakeup": plist(0x3997e8, 8, &mut seqs)?, "ukemi": plist(0x399808, 3, &mut seqs)?, "throw_escape": plist(0x399818, 12, &mut seqs)?,
     });
     // fixed sequences started directly by the state handlers
-    let fixed_va = [("idle", 0x391758), ("guard1", 0x3917b8), ("wake_tap", 0x3917c8), ("guard10", 0x3917e0), ("guard7", 0x3917f0),
-        ("kick1", 0x391810), ("tap_f", 0x391830), ("tap_b", 0x391868), ("backdash", 0x3918c0), ("evade_up", 0x3918e0),
-        ("evade_down", 0x391960), ("dP2", 0x391a00), ("crouch_guard7", 0x391a30), ("approach", 0x391a50), ("dash_in", 0x391a70),
-        ("rev_bPK", 0x391ae0), ("rev_dbPK", 0x391af0), ("rev_bPKG_fP", 0x391b10), ("rev_bPKG", 0x391b40),
-        ("evade_down_PKG", 0x391bf0), ("evade_up_PKG", 0x391c18), ("rev_dfPK", 0x392590), ("ufKG", 0x392e50),
-        ("rev_fPK", 0x393db8), ("rev_dPK", 0x393de8)];
+    let fixed_va = [
+        ("idle", 0x391758),
+        ("guard1", 0x3917b8),
+        ("wake_tap", 0x3917c8),
+        ("guard10", 0x3917e0),
+        ("guard7", 0x3917f0),
+        ("kick1", 0x391810),
+        ("tap_f", 0x391830),
+        ("tap_b", 0x391868),
+        ("backdash", 0x3918c0),
+        ("evade_up", 0x3918e0),
+        ("evade_down", 0x391960),
+        ("dP2", 0x391a00),
+        ("crouch_guard7", 0x391a30),
+        ("approach", 0x391a50),
+        ("dash_in", 0x391a70),
+        ("rev_bPK", 0x391ae0),
+        ("rev_dbPK", 0x391af0),
+        ("rev_bPKG_fP", 0x391b10),
+        ("rev_bPKG", 0x391b40),
+        ("evade_down_PKG", 0x391bf0),
+        ("evade_up_PKG", 0x391c18),
+        ("rev_dfPK", 0x392590),
+        ("ufKG", 0x392e50),
+        ("rev_fPK", 0x393db8),
+        ("rev_dPK", 0x393de8),
+    ];
     let mut fixed = Map::new();
     for (n, va) in fixed_va {
         fixed.insert(n.into(), json!(seq(va, &mut seqs)?));
     }
-    const PN: [&str; 11] = ["atk_cooldown", "throw_cooldown", "guard_cooldown", "p_attack", "p_throw", "p_guard", "p_evade",
-        "p_reversal", "evade_counter", "p_stagger_escape", "p_ukemi"];
+    const PN: [&str; 11] = [
+        "atk_cooldown",
+        "throw_cooldown",
+        "guard_cooldown",
+        "p_attack",
+        "p_throw",
+        "p_guard",
+        "p_evade",
+        "p_reversal",
+        "evade_counter",
+        "p_stagger_escape",
+        "p_ukemi",
+    ];
     let params = |va: usize| -> Result<Value> {
         let mut m = Map::new();
         for i in 0..3 {
@@ -1043,16 +1305,23 @@ pub fn parse_cpu_ai(elf: &[u8]) -> Result<Value> {
         Ok(Value::Object(m))
     };
     let level_params: Vec<Value> = (0..31).map(|i| params(0x3993c0 + 14 * i)).collect::<Result<_>>()?;
-    let level_table: Vec<Vec<i8>> = (0..5).map(|r| (0..16).map(|c| u8a(0x51b890 + 16 * r + c).map(|b| b as i8)).collect::<Result<_>>()).collect::<Result<_>>()?;
+    let level_table: Vec<Vec<i8>> = (0..5)
+        .map(|r| (0..16).map(|c| u8a(0x51b890 + 16 * r + c).map(|b| b as i8)).collect::<Result<_>>())
+        .collect::<Result<_>>()?;
     let mut down = Map::new();
     for (c, cn) in CH.iter().enumerate() {
         let f = |o: usize| -> Result<f64> { Ok(f32::from_bits(u32a(o)?) as f64) };
-        down.insert(cn.to_string(), json!([(f(0x399704 + 12 * c)? * 1e4).round() / 1e4, (f(0x399708 + 12 * c)? * 1e4).round() / 1e4]));
+        down.insert(
+            cn.to_string(),
+            json!([(f(0x399704 + 12 * c)? * 1e4).round() / 1e4, (f(0x399708 + 12 * c)? * 1e4).round() / 1e4]),
+        );
     }
     let b5 = |va: usize| -> Result<Vec<u8>> { (0..5).map(|i| u8a(va + i)).collect() };
-    Ok(json!({"format": "vf4_cpu_ai", "characters": CH.to_vec(), "level_table": level_table, "level_params": level_params,
+    Ok(
+        json!({"format": "vf4_cpu_ai", "characters": CH.to_vec(), "level_table": level_table, "level_params": level_params,
         "aggressive_p_attack": b5(0x399848)?, "reversal_base": b5(0x51b8e0)?, "down_attack_window": down,
-        "char_tables": char_tables, "lists": lists, "fixed": fixed, "sequences": seqs}))
+        "char_tables": char_tables, "lists": lists, "fixed": fixed, "sequences": seqs}),
+    )
 }
 
 /// The ELF's `.symtab` data and function symbols as (address, size, name), sorted by address (Evolution's
@@ -1068,7 +1337,8 @@ pub fn elf_symbols(elf: &[u8]) -> Result<Vec<(u32, u32, String)>> {
         let (off, size, link) = (sec(i, 16)? as usize, sec(i, 20)? as usize, sec(i, 24)? as usize);
         let strs = sec(link, 16)? as usize;
         for s in (off..off + size).step_by(16) {
-            let (name, value, sz, info) = (rd_u32(elf, s)?, rd_u32(elf, s + 4)?, rd_u32(elf, s + 8)?, rd_u8(elf, s + 12)?);
+            let (name, value, sz, info) =
+                (rd_u32(elf, s)?, rd_u32(elf, s + 4)?, rd_u32(elf, s + 8)?, rd_u8(elf, s + 12)?);
             if name != 0 && matches!(info & 0xf, 1 | 2) {
                 out.push((value, sz, cstr(elf, strs + name as usize)));
             }
@@ -1087,8 +1357,10 @@ pub fn elf_symbols(elf: &[u8]) -> Result<Vec<(u32, u32, String)>> {
 /// up 0x80); other objects are u32 words, a word pointing at an object's start given as its name. The tables are
 /// indexed by character id (`characters`); e.g. `cpu_chara_nrm_tbl` -> `cpu_akira_tbl` -> `CM_P_DP`, ...
 pub fn parse_cpu_ai_evo(elf: &[u8]) -> Result<Value> {
-    const CH: [&str; 16] = ["akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei",
-        "vanessa", "dural", "goh", "brad"];
+    const CH: [&str; 16] = [
+        "akira", "sarah", "lau", "shun", "jeffry", "pai", "jacky", "kage", "lion", "wolf", "aoi", "leifei", "vanessa",
+        "dural", "goh", "brad",
+    ];
     let syms = elf_symbols(elf)?;
     let at = |n: &str| syms.iter().find(|s| s.2 == n).map(|s| s.0).ok_or_else(|| anyhow::anyhow!("no symbol {n}"));
     let (lo, hi) = (at("CM_no_act")?, at("CPU_FORWARD_DIST")? + 8);
@@ -1102,7 +1374,18 @@ pub fn parse_cpu_ai_evo(elf: &[u8]) -> Result<Value> {
         };
         out.insert(name.to_string(), v);
     }
-    Ok(json!({"format": "vf4evo_cpu_ai", "characters": CH.to_vec(), "objects": out}))
+    // enemy_init_main/enm_rank_set read 31 packed, fourteen-byte rows:
+    // three u16 delays and eight byte rates. The generic u32 export above
+    // truncates the final two bytes, so it cannot represent the whole table.
+    let rates_at = at("cpu_rate_tbl")? as usize - 0xfff80;
+    let rates = (0..31)
+        .map(|rank| -> Result<Value> {
+            let p = rates_at + rank * 14;
+            Ok(json!({"delays": [rd_u16(elf, p)?, rd_u16(elf, p + 2)?, rd_u16(elf, p + 4)?],
+            "rates": (0..8).map(|i| rd_u8(elf, p + 6 + i)).collect::<Result<Vec<_>>>()?}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"format": "vf4evo_cpu_ai", "characters": CH.to_vec(), "objects": out, "rank_parameters": rates}))
 }
 
 /// The data objects `pick` takes (a size from the symbol, else up to the next symbol), each as `(va, name, words,
@@ -1126,7 +1409,8 @@ fn named_objects<'a>(
     let starts: std::collections::BTreeMap<u32, &str> = objs.iter().map(|o| (o.0, o.2)).collect();
     objs.iter()
         .map(|&(a, n, name)| {
-            let words: Vec<u32> = (0..n as usize / 4).map(|k| rd_u32(elf, a as usize + 4 * k - VA)).collect::<Result<_>>()?;
+            let words: Vec<u32> =
+                (0..n as usize / 4).map(|k| rd_u32(elf, a as usize + 4 * k - VA)).collect::<Result<_>>()?;
             let w = words.iter().map(|w| starts.get(w).map_or(json!(w), |s| json!(s))).collect();
             Ok((a, name, words, w))
         })
@@ -1141,8 +1425,22 @@ fn named_objects<'a>(
 pub fn parse_modes_evo(elf: &[u8]) -> Result<Value> {
     const VA: usize = 0xfff80;
     const GROUPS: [(&str, &[&str]); 4] = [
-        ("items", &["item_", "itm_", "msn_item", "mission_item_give_tbl", "mission_money_give_tbl", "scramble_prize_item", "opt_fname_"]),
-        ("quest", &["va_npc_data", "va_npc_go_pattern", "npc_name_tbl", "quest_2_", "vam_", "rank_char_tbl", "mission_one_"]),
+        (
+            "items",
+            &[
+                "item_",
+                "itm_",
+                "msn_item",
+                "mission_item_give_tbl",
+                "mission_money_give_tbl",
+                "scramble_prize_item",
+                "opt_fname_",
+            ],
+        ),
+        (
+            "quest",
+            &["va_npc_data", "va_npc_go_pattern", "npc_name_tbl", "quest_2_", "vam_", "rank_char_tbl", "mission_one_"],
+        ),
         ("training", &["TrnStage", "trn_", "trial", "missionconfig", "mission_title"]),
         ("menu", &["sMainSel_"]),
     ];
@@ -1152,12 +1450,15 @@ pub fn parse_modes_evo(elf: &[u8]) -> Result<Value> {
     let string = |w: u32| -> Option<String> {
         let o = (w as usize).checked_sub(VA).filter(|_| (0x10_0000..0x59_c880).contains(&w))?;
         let s = elf.get(o..)?.split(|&b| b == 0).next()?;
-        (s.len() >= 2 && s.len() < 64 && s.iter().all(|b| (0x20..0x7f).contains(b))).then(|| String::from_utf8_lossy(s).into_owned())
+        (s.len() >= 2 && s.len() < 64 && s.iter().all(|b| (0x20..0x7f).contains(b)))
+            .then(|| String::from_utf8_lossy(s).into_owned())
     };
     let mut out = Map::new();
     for (group, prefixes) in GROUPS {
         let mut objs = Map::new();
-        for (a, name, words, mut w) in named_objects(elf, &syms, |s| data(s) && prefixes.iter().any(|p| s.2.starts_with(p)))? {
+        for (a, name, words, mut w) in
+            named_objects(elf, &syms, |s| data(s) && prefixes.iter().any(|p| s.2.starts_with(p)))?
+        {
             for (v, &x) in w.iter_mut().zip(&words) {
                 if v.is_u64() {
                     if let Some(s) = string(x) {
@@ -1169,7 +1470,184 @@ pub fn parse_modes_evo(elf: &[u8]) -> Result<Value> {
         }
         out.insert(group.to_string(), Value::Object(objs));
     }
-    Ok(json!({"format": "vf4evo_modes", "groups": out}))
+    Ok(
+        json!({"format": "vf4evo_modes", "groups": out, "selector": parse_selector_evo(elf)?, "main_menu": parse_main_menu_evo(elf)?, "free_training": parse_free_training_evo(elf)?}),
+    )
+}
+
+/// MainSel's direct PS2 sound requests were absent from snd_name_tbl. Resolve
+/// the immediate operands here so native menus can use the converted banks.
+pub fn parse_main_menu_evo(elf: &[u8]) -> Result<Value> {
+    let immediate = |address: usize, register: u32| -> Result<u32> {
+        let instruction = rd_u32(elf, address - 0xfff80)?;
+        anyhow::ensure!(instruction >> 16 == 0x2400 | register, "unexpected MainSel instruction at {address:x}");
+        Ok(instruction & 0xffff)
+    };
+    let mut cues = Map::new();
+    for (name, address) in [
+        ("move", 0x25901c),
+        ("confirm", 0x259284),
+        ("submenu", 0x259454),
+        ("open", 0x25c178),
+        ("restore", 0x25eac4),
+        ("mask", 0x225fdc),
+    ] {
+        let packed = immediate(address, 4)?;
+        let bank = match packed >> 8 {
+            8 => "SE_PS2_COMMON",
+            9 => "SE_PS2_UNQ_SELECTOR",
+            port => anyhow::bail!("unexpected MainSel sound port {port}"),
+        };
+        cues.insert(name.into(), json!({"request": packed, "bank": bank, "set": 1, "sequence": packed & 0x7f}));
+    }
+    // vfx_sel_chara_sub: changed character uses sel cursor sound table;
+    // deciding requests snd_name_tbl id 0x39d on the system bank (port 0).
+    let move_id = u32::from(rd_u16(elf, 0x54c7e8 - 0xfff80)?);
+    let confirm_id = immediate(0x23c238, 4)?;
+    for (name, id) in [("selector_move", move_id), ("selector_confirm", confirm_id)] {
+        let address = 0x5738a0 + id as usize * 16 + 12 - 0xfff80;
+        cues.insert(name.into(), json!({"sound_id": id, "bank": "SE_SYSTEM", "set": rd_u16(elf, address)?, "sequence": rd_u16(elf, address + 2)?}));
+    }
+    anyhow::ensure!(immediate(0x25c154, 4)? == 0x7ffe, "MainSel music is not a stream");
+    Ok(json!({
+        "source": "SLUS_206.16 Console_MainSel_Update / Init_Second_Req / UpdateList",
+        "sounds": cues, "music_stream": immediate(0x25c15c, 5)?,
+        "presentation_hz": 60,
+        "animation_source": "MoveNearCsr 0x25ac30, DispTitle 0x25a2f0, DispPika 0x259df0, UpdatePosition 0x25f440",
+        "additive_images": ["ui/dsp_mainsel/hikari.png"]
+    }))
+}
+
+/// LibWindow definitions used by frtrCtrlMain. These local symbols do not
+/// match the old `trn_` filter, so the raw mode export omitted them entirely.
+/// Text ids refer to TRN_FREE.FTS; dimensions exclude the window's frame.
+pub fn parse_free_training_evo(elf: &[u8]) -> Result<Value> {
+    const VA: usize = 0xfff80;
+    let word = |a: usize| rd_u32(elf, a.checked_sub(VA).ok_or_else(|| anyhow::anyhow!("invalid training pointer"))?);
+    let mut windows = Map::new();
+    for (name, a) in [
+        ("root", 0x4c0740),
+        ("cpu", 0x4c0800),
+        ("actions", 0x4c0830),
+        ("counter", 0x4c0860),
+        ("details", 0x4c0890),
+        ("speed", 0x4c08c0),
+        ("display", 0x4c08f0),
+        ("position", 0x4c0920),
+        ("ring", 0x4c0950),
+        ("character_select", 0x4c0980),
+        ("main_menu", 0x4c09b0),
+    ] {
+        let rows_at = word(a + 24)? as usize;
+        let count = word(a + 28)? as usize;
+        anyhow::ensure!(count <= 32, "invalid training window row count");
+        let mut rows = Vec::new();
+        for i in 0..count {
+            let (kind, value) = (word(rows_at + i * 8)?, word(rows_at + i * 8 + 4)?);
+            if matches!(kind, 3 | 4) {
+                let p = value as usize;
+                let (choices_at, count) = (word(p + 4)? as usize, (word(p + 12)? & 255) as usize);
+                anyhow::ensure!(count <= 32, "invalid training choice count");
+                let choices = (0..count).map(|i| word(choices_at + i * 4)).collect::<Result<Vec<_>>>()?;
+                rows.push(json!({"kind": "choice", "text": word(p)?, "choices": choices}));
+            } else {
+                anyhow::ensure!(kind <= 2, "unknown training window row kind {kind}");
+                rows.push(json!({"kind": if kind == 1 { "text" } else { "action" }, "text": value}));
+            }
+        }
+        windows.insert(
+            name.into(),
+            json!({
+                "origin": [f32::from_bits(word(a)?), f32::from_bits(word(a+4)?)],
+                "size": [f32::from_bits(word(a+12)?), f32::from_bits(word(a+16)?)],
+                "centered": word(a+32)? != 0, "rows": rows,
+            }),
+        );
+    }
+    let mut states = Vec::new();
+    for id in 0..16 {
+        let a = 0x4baf70 + id * 12;
+        let (p, count) = (word(a)? as usize, word(a + 4)? as usize);
+        anyhow::ensure!(count <= 8, "invalid character training state count");
+        states.push((0..count).map(|i| word(p + i * 4)).collect::<Result<Vec<_>>>()?);
+    }
+    let mut edge_positions = Vec::new();
+    for side in 0..2 {
+        let a = 0x4badc0 + side * 12;
+        let p = [f32::from_bits(word(a)?), f32::from_bits(word(a + 4)?), f32::from_bits(word(a + 8)?)];
+        anyhow::ensure!(p.iter().all(|v| v.is_finite() && v.abs() < 100.0), "invalid training edge position");
+        edge_positions.push(p);
+    }
+    // lwdDispCommandTex's rectangles in SCROLL/_TRA_COM_PKG. Preserve the
+    // command tags in the strings; consumers need these sprites to render
+    // commands rather than silently dropping <CMD_P>/<CMD_2P>.
+    let mut command_icons = Map::new();
+    for (i, key) in ["P", "K", "G", "1", "2", "3", "4", "6", "7", "8", "9", "+"].iter().enumerate() {
+        let a = 0x543ac0 + i * 16;
+        let r = [
+            f32::from_bits(word(a)?),
+            f32::from_bits(word(a + 4)?),
+            f32::from_bits(word(a + 8)?),
+            f32::from_bits(word(a + 12)?),
+        ];
+        anyhow::ensure!(
+            r.iter().all(|v| v.is_finite() && *v >= 0.0)
+                && r[2] > 0.0
+                && r[3] > 0.0
+                && r[0] + r[2] <= 256.0
+                && r[1] + r[3] <= 128.0,
+            "invalid command icon rectangle"
+        );
+        command_icons.insert((*key).into(), json!(r));
+    }
+    Ok(
+        json!({"windows": windows, "states_by_character": states, "edge_positions": edge_positions, "command_icons": command_icons}),
+    )
+}
+
+/// Typed selector data. Signed byte offsets are per character and costume,
+/// not interchangeable with the roster/profile/name layout ordering.
+pub fn parse_selector_evo(elf: &[u8]) -> Result<Value> {
+    const VA: usize = 0xfff80;
+    let offsets = elf
+        .get(0x54cc70 - VA..0x54cc70 - VA + 16 * 8)
+        .ok_or_else(|| anyhow::anyhow!("truncated Evolution selector offsets"))?;
+    let versus = elf
+        .get(0x54cd10 - VA..0x54cd10 - VA + 16 * 16)
+        .ok_or_else(|| anyhow::anyhow!("truncated Evolution VS selector offsets"))?;
+    let appearances = elf
+        .get(0x54c7d0 - VA..0x54c7d0 - VA + 16)
+        .ok_or_else(|| anyhow::anyhow!("truncated Evolution selector appearances"))?;
+    let mut characters = Vec::new();
+    for (id, row) in offsets.chunks_exact(8).enumerate() {
+        let profile = rd_u16(elf, 0x4468b0 - VA + id * 2)?;
+        let mut names = Vec::new();
+        for side in 0..2 {
+            let n = rd_u16(elf, 0x446960 - VA + id * 4 + side * 2)?;
+            names.push(n.checked_sub(158).filter(|_| n != u16::MAX));
+        }
+        let costumes: Vec<_> = row
+            .chunks_exact(4)
+            .map(|c| {
+                json!({
+                    "portrait": [c[0] as i8, c[1] as i8],
+                    "figure": [c[2] as i8, c[3] as i8],
+                })
+            })
+            .collect();
+        let sides: Vec<_> = versus[id * 16..id * 16 + 16]
+            .chunks_exact(8)
+            .map(|side| {
+                side.chunks_exact(4)
+                    .map(|c| json!({"portrait": [c[0] as i8, c[1] as i8], "figure": [c[2] as i8, c[3] as i8]}))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        characters.push(json!({"id": id, "profile_frame": profile.checked_sub(88).filter(|_| profile != u16::MAX), "name_frames": names, "costumes": costumes, "versus": sides, "appearance_xor": appearances[id]}));
+    }
+    // DrawSelTexLoadQueue renders into a 512x320 temporary surface with
+    // origin (256,224), then scales that surface about (256,160).
+    Ok(json!({"characters": characters, "portrait_base": [300,319], "figure_base": [428,159]}))
 }
 
 /// Character id for the 3-letter training file suffix (`AKI`, `SAR`, ...).
@@ -1279,7 +1757,8 @@ mod tests {
             g.add(b.id_base(), n.clone());
             bank_names.push(n);
         }
-        let lists = std::env::var("VF4_ELF").ok().map(|p| parse_training_command_lists(&std::fs::read(p).unwrap()).unwrap());
+        let lists =
+            std::env::var("VF4_ELF").ok().map(|p| parse_training_command_lists(&std::fs::read(p).unwrap()).unwrap());
         for (b, n) in MOTION_BANKS.iter().zip(&bank_names) {
             let d = std::fs::read(fs.join(format!("MOTHEAD_{}.BIN", b.key))).unwrap();
             let mut v = json!({"bank": b.key});
@@ -1288,7 +1767,11 @@ mod tests {
                 v["smooth"] = parse_smooth(&std::fs::read(fs.join(format!("SMOOTH_{s}.BIN"))).unwrap()).unwrap();
             }
             if let Some(o) = &out {
-                crate::util::write_file(&o.join(format!("mothead_{}.json", b.key.to_lowercase())), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+                crate::util::write_file(
+                    &o.join(format!("mothead_{}.json", b.key.to_lowercase())),
+                    serde_json::to_string_pretty(&v).unwrap().as_bytes(),
+                )
+                .unwrap();
             }
         }
         for e in std::fs::read_dir(&fs).unwrap() {
@@ -1297,7 +1780,11 @@ mod tests {
             if f.starts_with("CTRL_") || f.starts_with("CTTR_") {
                 let v = parse_ctrl(&std::fs::read(&p).unwrap(), &g).unwrap();
                 if let Some(o) = &out {
-                    crate::util::write_file(&o.join(f.to_lowercase().replace(".bin", ".json")), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+                    crate::util::write_file(
+                        &o.join(f.to_lowercase().replace(".bin", ".json")),
+                        serde_json::to_string_pretty(&v).unwrap().as_bytes(),
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -1305,7 +1792,8 @@ mod tests {
             let p = e.unwrap().path();
             let f = p.file_name().unwrap().to_string_lossy().to_string();
             let v = if let Some(sfx) = f.strip_prefix("CMTR_").and_then(|s| s.strip_suffix(".DEMO")) {
-                let moves = training_char_id(sfx).and_then(|c| lists.as_ref().map(|l| l["characters"][c]["moves"].clone()));
+                let moves =
+                    training_char_id(sfx).and_then(|c| lists.as_ref().map(|l| l["characters"][c]["moves"].clone()));
                 parse_demo(&std::fs::read(&p).unwrap(), moves.as_ref()).unwrap()
             } else if f.starts_with("CHECKCOMMAND_") {
                 parse_checkcommand(&std::fs::read(&p).unwrap()).unwrap()
@@ -1313,11 +1801,19 @@ mod tests {
                 continue;
             };
             if let Some(o) = &out {
-                crate::util::write_file(&o.join(f.to_lowercase() + ".json"), serde_json::to_string_pretty(&v).unwrap().as_bytes()).unwrap();
+                crate::util::write_file(
+                    &o.join(f.to_lowercase() + ".json"),
+                    serde_json::to_string_pretty(&v).unwrap().as_bytes(),
+                )
+                .unwrap();
             }
         }
         if let (Some(l), Some(o)) = (&lists, &out) {
-            crate::util::write_file(&o.join("training_command_lists.json"), serde_json::to_string_pretty(l).unwrap().as_bytes()).unwrap();
+            crate::util::write_file(
+                &o.join("training_command_lists.json"),
+                serde_json::to_string_pretty(l).unwrap().as_bytes(),
+            )
+            .unwrap();
         }
     }
 }

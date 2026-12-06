@@ -1,0 +1,6 @@
+{
+  "source": "Live SLUS-20616 selector; tex_stream buffer at *(0x72f240), 256x128 RGB555, 2026-12-06; exact match to independently expanded source VQM frame.",
+  "frame": 39,
+  "raw_sha256": "8ebd0b65a069878511673a2768ff498d130c2a1521a3b3eca90476c2dd9b6354",
+  "rgba_fnv1a64": "66af67d88925dd06"
+}

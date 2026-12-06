@@ -269,6 +269,15 @@ fn evolution_disc() {
     let elf = read("SLUS_206.16");
     // the rewritten CPU's tables by symbol: per character -> Akira's normal table -> its first sequence (P, 2P)
     let cpu = ok_vf4_converter::charlogic::parse_cpu_ai_evo(&elf).unwrap();
+    let ranks: serde_json::Value = serde_json::from_str(include_str!("evo_ps2_cpu_ranks.json")).unwrap();
+    assert_eq!(cpu["rank_parameters"].as_array().unwrap().len(), 31);
+    for row in ranks["rows"].as_array().unwrap() {
+        assert_eq!(row["observed_rank"], row["rank"]);
+        let rank = row["rank"].as_u64().unwrap() as usize;
+        assert_eq!(cpu["rank_parameters"][rank]["delays"], row["delays"]);
+        assert_eq!(cpu["rank_parameters"][rank]["rates"], row["rates"]);
+    }
+    assert_eq!(cpu["rank_parameters"][30]["rates"][7], 240); // previously truncated
     let o = &cpu["objects"];
     assert_eq!(o["cpu_chara_nrm_tbl"]["words"][15], "cpu_mue_tbl");
     assert_eq!(o["cpu_akira_tbl"]["words"][0], "CM_P_DP");
@@ -485,6 +494,10 @@ fn evolution_pack() {
         )
         .unwrap();
         let m: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("assets/manifest.json")).unwrap(),
+            std::fs::read(out.join("manifest.json")).unwrap()
+        );
         assert_eq!(m["fighters"].as_array().unwrap().len(), 16);
         // Evolution's 30 and VF4's 14 it keeps for the VS select's old versions (stages.json's `<code>_OLD`)
         assert_eq!(m["stages"].as_array().unwrap().len(), 44);

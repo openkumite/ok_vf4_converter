@@ -96,3 +96,46 @@ functions) and the per-NPC files `LVA_NPC_<n>.BIN`.
 `TrnStage` (ring type -> stage 7, 9, 10, 8), `trn_*` (combo lists `trn_combo_data_<chr>`, their strings, the CPU's
 `trn_cpu_*` tables), `trial*` (trial menu categories, tutorial / tactics / challenge data), `missionconfig*`,
 `mission_title*`. Free training's settings block `FreeTrn` is RAM (above).
+
+## Native-port follow-up (2026-12-06)
+
+Live retail Evolution confirms that ARCADE goes directly to character selection;
+its stored course submenu is not the normal entry flow. Treat the earlier menu
+interpretation as data inventory, not a verified user flow. The function named
+`check_total_time_for_dural` is called from stage sound loading; its name alone
+is not evidence for a Dural unlock rule.
+
+`parse_cpu_ai_evo` now also exports `rank_parameters`: 31 rows of three u16
+`delays` and eight byte `rates`, matching `enemy_init_main` / `enm_rank_set`.
+The generic `objects.cpu_rate_tbl.words` is retained for compatibility but drops
+the last two bytes of the 434-byte symbol. Use the typed export for full rows.
+Every row is checked against live reference measurements in
+`tests/evo_ps2_cpu_ranks.json`; rank 30 ends with rates 255 and 240.
+
+All 128 FTX_US FTS files are now exported as `ui/text/<stem>.json` and `.png`.
+The JSON retains full-width Unicode glyph keys and strings, including inline
+layout markup. Unassigned two-byte character codes map losslessly to U+F0000
+plus the original big-endian code (e.g. custom Training icons). Atlas pages are
+256x256 stacked vertically; callers must use each font's runtime cell dimensions.
+This supersedes the earlier note that item-name strings were not decoded.
+
+## Main menu presentation metadata (2026-12-06)
+
+`modes.json.main_menu` now exports the MainSel sound requests directly from
+validated SLUS_206.16 instruction operands. These requests bypass `snd_name_tbl`:
+move 0x802, confirm 0x903, submenu/back 0x900, entrance 0x904, list restore 0x807,
+and title-to-menu mask 0x806. Each resolves to a bank, set and sequence in
+`audio/se.json`. The mask request belongs to `mainsel_mode_mask_init` (0x225fd0),
+not the main-menu exit. List restore is exported separately; it is not an
+unconditional exit cue.
+
+Character selector move/confirm use system bank set 0, sequences 0/1, resolved
+from `cursor_se` at 0x54c7e8 and the `vfx_sel_chara_sub` request at 0x23c238 via
+`snd_name_tbl` (sound ids 926/925). MainSel music is stream 41, PS2_TOP.
+`presentation_hz` is 60. `additive_images` identifies HIKARI: its dark, opaque
+atlas background is intended for additive RGB composition, not alpha-over.
+The image bytes remain intact; the native renderer applies that blend.
+
+Disc-backed UI tests validate these requests and reject a changed MainSel
+instruction or truncated executable. They supplement the existing selector,
+font/window and texture tests; this metadata does not implement missing modes.

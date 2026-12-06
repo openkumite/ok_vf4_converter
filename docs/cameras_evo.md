@@ -1,0 +1,22 @@
+# Evolution authored winner cameras
+
+SLUS_206.16: `pose_sicam_tbl` at 0x421330 has 288 pointers to
+16-byte records: channel-pointer table, half-float defaults, float start/end
+time, flags. Eight channels are eye XYZ, target XYZ, roll degrees, FOV degrees.
+Each non-null channel points to a u16 count and a u32 key pointer at +4.
+Eight-byte keys contain i16 frame, half incoming tangent, half outgoing
+tangent, half value. `calc_curve_value16_camera` (0x2a9580) evaluates cubic
+Hermite in seconds (key frame /60), clamping outside the key interval.
+
+`vfx_winner_pose_tbl` at 0x570490 has ten (u16 motion, i16 camera) pairs
+per character, in executable character order. Camera -1 requests the
+procedural camera. `rob_winner_pose_init` selects the default first three
+poses or button-dependent alternatives. `calc_si_camera` type 2 mirrors
+local X and transforms both eye and target through F+0x3d8. The game samples
+the previous elapsed time plus track start before incrementing elapsed.
+
+Export: gameplay/cameras.json. The engine performs high-level interpolation;
+no guest instructions execute. Disc-backed tests cover table identities,
+key ordering and truncated input. Live camera-work comparison lives in
+OpenKumite tests/evo_ps2_winner_camera.json. Stage-specific alternate tracks
+selected by change_pose_camera remain a follow-up.

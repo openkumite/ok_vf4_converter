@@ -14,6 +14,142 @@ use std::collections::HashMap;
 /// segment: 0xff000 in SLUS_203.23, 0xfff80 in SLUS_206.16).
 struct Elf<'a>(&'a [u8], usize);
 
+/// Evolution's breakable fence placement (efc_fence_def_disp 0x279440).
+/// Bank 1 is EVOEF2; object numbers are display groups, not mesh indices.
+pub fn parse_fences_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let mut stages = Map::new();
+    for (code, roots) in [("ROM", 0x44e208), ("YAM", 0x44eea8)] {
+        let mut lists = Vec::new();
+        for list in 0..2 {
+            let root = e.u32(roots + list * 4)? as usize;
+            let mut entries = Vec::new();
+            for i in 0..24 {
+                let p = root + i * 0x24;
+                let position = e.f32s(p, 3)?;
+                let object = e.i32(p + 0x10)?;
+                let remnant = e.i32(p + 0x14)?;
+                if position.iter().any(|v| !v.is_finite() || v.abs() > 100.0) || !(0..4096).contains(&object) || !(-1..4096).contains(&remnant) {
+                    bail!("invalid {code} fence {i}");
+                }
+                entries.push(json!({"position": position, "yaw": e.i16(p + 0xc)?,
+                    "object": object, "remnant": remnant, "remnant_yaw": e.i16(p + 0x1e)?}));
+            }
+            lists.push(entries);
+        }
+        stages.insert(code.into(), json!({"file": format!("stages/effects/evoef2_{}.glb", code.to_lowercase()),
+            "panels": lists[0], "posts": lists[1]}));
+    }
+    Ok(json!({"format": "vf4evo_fences", "source": "SLUS_206.16 efc_rom_fence_roots / efc_yam_fence_roots", "stages": stages}))
+}
+
+/// Evolution's motion-branch input tables, read by rct_select_mhsub (0x1ee840).
+/// Conditions are [value, mask, kind]: kind 0 rejects held bits, 1 compares newly
+/// pressed bits, 2 compares held bits. Holds are [counter, release mask, direction].
+/// Kept as data so the engine need not assume the original VF4 executable's tables.
+pub fn parse_input_evo(data: &[u8]) -> Result<Value> {
+    let elf = elf_of(data);
+    let table = |va: usize, count: usize| -> Result<Vec<[u16; 3]>> {
+        (0..count).map(|i| {
+            let at = va + i * 6;
+            Ok([elf.i16(at)? as u16, elf.i16(at + 2)? as u16, elf.i16(at + 4)? as u16])
+        }).collect()
+    };
+    let conditions = table(0x548960, 54)?;
+    let holds = table(0x3e86b0, 16)?;
+    if conditions.iter().any(|r| r[2] > 2) || holds.iter().any(|r| r[0] > 7) {
+        bail!("Evolution motion-branch input tables are invalid");
+    }
+    Ok(json!({"format": "vf4evo_input", "conditions": conditions, "holds": holds,
+        "source": {"boot": "SLUS_206.16", "conditions": 0x548960, "holds": 0x3e86b0, "reader": 0x1ee840}}))
+}
+
+/// Evolution's authored winner cameras. Eight Hermite channels are eye XYZ,
+/// target XYZ, roll and FOV. Keys store frame, incoming/outgoing tangent and
+/// value; calc_curve_value16_camera (0x2a9580) evaluates time in seconds.
+pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let half = |at| -> Result<f32> {
+        let h = e.i16(at)? as u16 as u32;
+        let v = if h == 0 { 0.0 } else { f32::from_bits((((h & 0x7fff) << 13) + 0x3800_0000) | ((h & 0x8000) << 16)) };
+        if !v.is_finite() { bail!("non-finite camera value at {at:#x}"); }
+        Ok(v)
+    };
+    let mut cameras = Vec::new();
+    // pose_sicam_tbl ends at CAMERA_CAS_01_frame (0x4217b0).
+    for id in 0..288 {
+        let at = e.u32(0x421330 + id * 4)? as usize;
+        let channels = e.u32(at)? as usize;
+        let defaults = e.u32(at + 4)? as usize;
+        let timing = e.u32(at + 8)? as usize;
+        let start = e.f32(timing)?;
+        let end = e.f32(timing + 4)?;
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || end > 120.0 {
+            bail!("bad camera timing {id}");
+        }
+        let mut curves = Vec::new();
+        for axis in 0..8 {
+            let curve = e.u32(channels + axis * 4)? as usize;
+            let mut keys = Vec::new();
+            if curve != 0 {
+                let count = e.i16(curve)? as u16 as usize;
+                if count == 0 || count > 1024 { bail!("bad camera key count {id}/{axis}"); }
+                let keys_at = e.u32(curve + 4)? as usize;
+                let mut last = -1;
+                for k in 0..count {
+                    let key = keys_at + k * 8;
+                    let frame = e.i16(key)?;
+                    if frame < 0 || i32::from(frame) <= last { bail!("unordered camera keys {id}/{axis}"); }
+                    last = i32::from(frame);
+                    keys.push(json!([frame, half(key + 2)?, half(key + 4)?, half(key + 6)?]));
+                }
+            }
+            curves.push(json!({"default": half(defaults + axis * 2)?, "keys": keys}));
+        }
+        cameras.push(json!({"start": start, "end": end, "flags": e.u32(at + 12)?, "channels": curves}));
+    }
+    let mut winners = Vec::new();
+    for character in 0..17 {
+        let mut poses = Vec::new();
+        for slot in 0..10 {
+            let at = 0x570490 + character * 40 + slot * 4;
+            let motion = e.i16(at)? as u16;
+            let camera = e.i16(at + 2)?;
+            if camera < -1 || camera >= cameras.len() as i16 { bail!("bad winner camera {camera}"); }
+            poses.push(json!({"motion": motion, "camera": camera}));
+        }
+        winners.push(poses);
+    }
+    Ok(json!({"format": "vf4evo_cameras", "cameras": cameras, "winners": winners,
+        "source": {"boot": "SLUS_206.16", "curves": 0x421330, "winners": 0x570490,
+            "evaluate": 0x2a9580, "transform": 0x214fa8}}))
+}
+
+/// The 33-node celebration rig and per-costume corrections used by
+/// mot_calc_kao_loop / apply_face_mesh_mat. Kept separate from the body rig.
+pub fn parse_facial_animation_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let names = (0..31).map(|i| e.cstr(e.u32(0x45e000 + i * 4)? as usize, 64)).collect::<Result<Vec<_>>>()?;
+    let mut characters = Vec::new();
+    for id in 0..17 {
+        let model = e.u32(0x56df70 + id * 72 + 0x44)? as usize;
+        let table = e.u32(model + 0x88)? as usize;
+        let table = if table == 0 { 0x55fd10 } else { table };
+        let nodes = (0..33).map(|i| {
+            let a = table + i * 40;
+            Ok(json!({"flags": e.u32(a)?, "translation": e.f32s(a + 8, 3)?}))
+        }).collect::<Result<Vec<_>>>()?;
+        let costumes = (0..2).map(|c| {
+            let table = e.u32(0x46c900 + (id * 2 + c) * 4)? as usize;
+            (0..31).map(|i| e.f32s(table + i * 64, 16)).collect::<Result<Vec<_>>>()
+        }).collect::<Result<Vec<_>>>()?;
+        characters.push(json!({"nodes": nodes, "corrections": costumes}));
+    }
+    Ok(json!({"format": "vf4evo_facial_animation", "names": names, "characters": characters,
+        "basis": e.f32s(0x46c9a0, 16)?,
+        "source": {"boot": "SLUS_206.16", "pose": 0x2a3be0, "skin": 0x2b33f0}}))
+}
+
 fn elf_of(d: &[u8]) -> Elf<'_> {
     let base = (|| -> Option<usize> {
         let ph = u32::from_le_bytes(d.get(0x1c..0x20)?.try_into().ok()?) as usize;
@@ -702,12 +838,12 @@ pub fn parse_flow_evo(elf: &[u8]) -> Result<Value> {
         "main_menu": items,
         "arcade": {
             "fights": "cpu_mode_data_tbl (arcade.json): course = save_enemy_type 0x737078 & 3, 11 fights, the last Dural at DURAL STAGE; no condition for Dural",
-            "next": "after a won match (game_judge_init 0x22a4b0): total_time 0x7377b8 += chapter_time 0x7377b0; chapter 0x737788 += 1; chapter < 11: the next opponent / stage = cpu_mode_data_tbl[course][chapter] (to 0x43e148 / 0x43e150); chapter = 11: status_flag 0x737730 |= 0x20000 (cleared: the ending, ending_init 0x2272e0 / ending_main 0x227410)",
+            "next": "after every completed Arcade match (game_judge_init 0x22a470): total_time 0x7377b8 += chapter_time 0x7377b0 + round_time 0x737710, including losses; both elapsed counters reset. After a human win (0x22a4b0): chapter 0x737788 += 1; chapter < 11: the next opponent / stage = cpu_mode_data_tbl[course][chapter] (to 0x43e148 / 0x43e150); chapter = 11: status_flag 0x737730 |= 0x20000 (cleared: the ending, ending_init 0x2272e0 / ending_main 0x227410)",
             "dural_music": "load_stage_sound_sub 0x2cdbb0: DURAL STAGE (stage 15) plays sound_stg_dur2's music (sound 57) instead of sound_stg_dur's (161) when total_time >= 32401 frames (9:00); OLD DURAL STAGE (39) plays sound_stg_dur2_old's (3214) unless check_total_time_for_dural: total_time <= (2 x game_match_max + 2) x 3600",
             "lost": "a lost match goes to continue (console_continue_init: the count 0x7364a0 = 9; console_continue_disp: hud.json messages effects 5 / 6); check_continue_ok 0x225890 allows it in main mode 5 with sub mode 0 / 1 and no card-save or demo state"
         },
         "match": {
-            "rounds": "game_judge_init: the round's winner's game_match (0x737750 P1, 0x737751 P2) += 1; reaching game_match_max (0x737748, the OPTIONS round count) ends the match: status_flag |= 0x400 (and 0x800 when the winner's F+0x18 & 4: a CPU won); game_champion 0x737768 = the winner side",
+            "rounds": "game_judge_init: the round's winner's game_match (0x737750 P1, 0x737751 P2) += 1; reaching game_match_max (0x737748, the OPTIONS round count) ends the match: status_flag |= 0x400 (and 0x800 when the winner's F+0x18 & 4: a human won (live Arcade win/loss verified)); game_champion 0x737768 = the winner side",
             "perfect": "status_flag |= 0x80 when the winner's life F+0x10 equals its max F+0xf4",
             "draw": "both lives at 0 (a double K.O.): 0x22afc0, status_flag |= 0x100"
         }

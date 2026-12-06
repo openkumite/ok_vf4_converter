@@ -96,15 +96,22 @@ fn index_image(w: u32, h: u32, bpp: u32, pal: &[[u8; 4]], pix: &[u8], full: bool
     Ok(Image { w, h, rgba })
 }
 
-/// Horizontal colour-difference score, used to pick between CLUT layouts.
+/// Neighbour differences in both axes and all four channels. UI atlases can
+/// encode their shape mostly in alpha. GS rows can also have nearly constant
+/// RGB horizontally while alternating wildly vertically (SELECTOR's borders);
+/// a horizontal RGB-only score mistakes those scrambled rows for smooth art.
 fn roughness(img: &Image) -> u64 {
     let (w, h) = (img.w as usize, img.h as usize);
     let mut s = 0u64;
     for y in 0..h {
-        for x in 0..w.saturating_sub(1) {
+        for x in 0..w {
             let a = &img.rgba[(y * w + x) * 4..];
-            let b = &img.rgba[(y * w + x + 1) * 4..];
-            s += (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs() as u64).sum::<u64>();
+            for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                if nx < w && ny < h {
+                    let b = &img.rgba[(ny * w + nx) * 4..];
+                    s += (0..4).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs() as u64).sum::<u64>();
+                }
+            }
         }
     }
     s
@@ -152,10 +159,21 @@ fn unswizzle8(w: u32, h: u32, pix: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// GS memory: a page's blocks (PSMCT32: 8 x 4 blocks of 8 x 8, PSMT8 the same of 16 x 16; PSMT4: 4 x 8 of 32 x 16)
-const BLOCKS32: [[usize; 8]; 4] =
-    [[0, 1, 4, 5, 16, 17, 20, 21], [2, 3, 6, 7, 18, 19, 22, 23], [8, 9, 12, 13, 24, 25, 28, 29], [10, 11, 14, 15, 26, 27, 30, 31]];
+const BLOCKS32: [[usize; 8]; 4] = [
+    [0, 1, 4, 5, 16, 17, 20, 21],
+    [2, 3, 6, 7, 18, 19, 22, 23],
+    [8, 9, 12, 13, 24, 25, 28, 29],
+    [10, 11, 14, 15, 26, 27, 30, 31],
+];
 const BLOCKS4: [[usize; 4]; 8] = [
-    [0, 2, 8, 10], [1, 3, 9, 11], [4, 6, 12, 14], [5, 7, 13, 15], [16, 18, 24, 26], [17, 19, 25, 27], [20, 22, 28, 30], [21, 23, 29, 31],
+    [0, 2, 8, 10],
+    [1, 3, 9, 11],
+    [4, 6, 12, 14],
+    [5, 7, 13, 15],
+    [16, 18, 24, 26],
+    [17, 19, 25, 27],
+    [20, 22, 28, 30],
+    [21, 23, 29, 31],
 ];
 /// A PSMCT32 column's 8 x 2 pixels' words
 const COLUMN32: [[usize; 8]; 2] = [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]];
@@ -187,7 +205,8 @@ fn unswizzle(w: u32, h: u32, bpp: u32, pix: &[u8]) -> Option<Vec<u8>> {
     for y in 0..h {
         for x in 0..w {
             let (px, py) = (x % page_w, y % page_h);
-            let block = if bpp == 8 { BLOCKS32[py / block_h][px / block_w] } else { BLOCKS4[py / block_h][px / block_w] };
+            let block =
+                if bpp == 8 { BLOCKS32[py / block_h][px / block_w] } else { BLOCKS4[py / block_h][px / block_w] };
             let (column, row, i) = ((py % block_h) / 4, y % 4, x % 8);
             let shift = if (row >= 2) != (column % 2 == 1) { 4 } else { 0 };
             let page = (y / page_h) * per_row + x / page_w;
@@ -222,11 +241,8 @@ fn rgba5551(w: u32, h: u32, pix: &[u8], ps2_order: bool) -> Result<Image> {
     let mut rgba = Vec::with_capacity(n * 4);
     for i in 0..n {
         let v = u16le(pix, i * 2);
-        let (r, g, b) = if ps2_order {
-            (v & 31, (v >> 5) & 31, (v >> 10) & 31)
-        } else {
-            ((v >> 10) & 31, (v >> 5) & 31, v & 31)
-        };
+        let (r, g, b) =
+            if ps2_order { (v & 31, (v >> 5) & 31, (v >> 10) & 31) } else { ((v >> 10) & 31, (v >> 5) & 31, v & 31) };
         let e = |c: u16| ((c << 3) | (c >> 2)) as u8;
         rgba.extend_from_slice(&[e(r), e(g), e(b), 255]);
     }
@@ -270,6 +286,18 @@ fn decode_tex_entry(d: &[u8], w: u32, h: u32, o: usize, all_palettes: bool) -> R
     // a {u16 w, u16 h} pair precedes the pixels (after the palette for indexed formats)
     let dims_at = |p: usize| p + 4 <= d.len() && u16le(d, p) as u32 == w && u16le(d, p + 2) as u32 == h;
     let skip = |p: usize| if dims_at(p) { p + 4 } else { p };
+    // Evolution cnv_image_4 (0x1d9c90) and cnv_image_8 (0x1d9a50)
+    // upload palette alpha / 2 (truncated),
+    // except 255 -> 128. Bank bytes are full-range, not GS alpha.
+    // Preserve that quantization in the exported 0..255 representation.
+    let bank_alpha = |mut image: Image| {
+        for a in image.rgba.iter_mut().skip(3).step_by(4) {
+            if *a != 255 {
+                *a &= !1;
+            }
+        }
+        image
+    };
     match fmt & 3 {
         3 => Ok(TexEntry { image: rgba32(w, h, &d[skip(body)..], false)?, palettes: 1, variants: vec![] }),
         2 => Ok(TexEntry { image: rgba5551(w, h, &d[skip(body)..], true)?, palettes: 1, variants: vec![] }),
@@ -279,11 +307,11 @@ fn decode_tex_entry(d: &[u8], w: u32, h: u32, o: usize, all_palettes: bool) -> R
             let npal = if multi { 16 } else { 1 };
             let pal_all = read_palette(d, body, nc * npal)?;
             let pix = &d[skip(body + nc * npal * 4)..];
-            let image = index_image(w, h, bpp, &pal_all[..nc], pix, false)?;
+            let image = bank_alpha(index_image(w, h, bpp, &pal_all[..nc], pix, true)?);
             let mut variants = vec![];
             if multi && all_palettes {
                 for p in 1..npal {
-                    variants.push(index_image(w, h, bpp, &pal_all[p * nc..(p + 1) * nc], pix, false)?);
+                    variants.push(bank_alpha(index_image(w, h, bpp, &pal_all[p * nc..(p + 1) * nc], pix, true)?));
                 }
             }
             Ok(TexEntry { image, palettes: npal, variants })
@@ -358,8 +386,92 @@ pub fn decode_headerless(d: &[u8], bpp: u32) -> Result<Image> {
     if bpp == 32 { rgba32(w, h, d, false) } else { rgba5551(w, h, d, true) }
 }
 
+/// Headerless VQM's independent 16-bit frames. Each has a 256-entry codebook
+/// of four row-major RGB555 texels followed by one index per 2x2 block.
+/// Evolution decode_vq 0x1ecbf0; ts_sel_sky_start uses 256x128, 60 frames.
+pub fn decode_vqm_frame(d: &[u8], w: u32, h: u32, frame: usize) -> Result<Image> {
+    check_dims(w, h)?;
+    if w % 2 != 0 || h % 2 != 0 {
+        bail!("VQM dimensions must be even");
+    }
+    let frame_bytes = 2048 + (w * h / 4) as usize;
+    let start = frame.checked_mul(frame_bytes).ok_or_else(|| anyhow::anyhow!("VQM frame offset overflow"))?;
+    let end = start.checked_add(frame_bytes).ok_or_else(|| anyhow::anyhow!("VQM frame end overflow"))?;
+    let src = d.get(start..end).ok_or_else(|| anyhow::anyhow!("VQM frame truncated"))?;
+    let mut pixels = vec![0; (w * h * 2) as usize];
+    for y in 0..h as usize / 2 {
+        for x in 0..w as usize / 2 {
+            let code = usize::from(src[2048 + y * w as usize / 2 + x]) * 8;
+            for i in 0..4 {
+                let out = ((y * 2 + i / 2) * w as usize + x * 2 + i % 2) * 2;
+                pixels[out..out + 2].copy_from_slice(&src[code + i * 2..code + i * 2 + 2]);
+            }
+        }
+    }
+    rgba5551(w, h, &pixels, true)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_colour_alpha_masks_are_unswizzled() {
+        // One GS page: encode an opaque disc with a constant white
+        // palette. The shape exists only in coverage, as MAINSEL's ring does.
+        let (w, h) = (64u32, 32u32);
+        // PSMT8 addressing below is independent of the decoder's layout choice.
+        let mut packed = vec![0u8; (w * h) as usize];
+        let covered = |x: usize, y: usize| (x as i32 - 31).pow(2) + (y as i32 - 15).pow(2) < 12 * 12;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let block = (y & !15) * w as usize + (x & !15) * 2;
+                let swap = ((y + 2) >> 2 & 1) * 4;
+                let row = (((y & !3) >> 1) + (y & 1)) & 7;
+                let address = block + row * w as usize * 2 + ((x + swap) & 7) * 4 + ((y >> 1) & 1) + ((x >> 2) & 2);
+                packed[address] = u8::from(covered(x, y));
+            }
+        }
+        let mut pal = vec![[255, 255, 255, 0]; 256];
+        pal[1][3] = 255;
+        let image = super::index_image_auto(w, h, 8, &pal, &packed, true).unwrap();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                assert_eq!(image.rgba[(y * w as usize + x) * 4 + 3], if covered(x, y) { 255 } else { 0 });
+            }
+        }
+        // The linear variant must remain linear too.
+        for (i, value) in packed.iter_mut().enumerate() {
+            *value = u8::from(covered(i % w as usize, i / w as usize));
+        }
+        assert_eq!(super::index_image_auto(w, h, 8, &pal, &packed, true).unwrap().rgba, image.rgba);
+    }
+
+    #[test]
+    fn bank_palettes_follow_upload_alpha_quantization() {
+        for (fmt, colors, pixels) in [(0u8, 16, 8), (1, 256, 16)] {
+            for (source, expected) in
+                [(0, 0), (1, 0), (2, 2), (127, 126), (128, 128), (140, 140), (254, 254), (255, 255)]
+            {
+                let mut data = vec![fmt | 0x40, 0, 0, 0];
+                // All sixteen costume palettes take the same conversion.
+                for _ in 0..colors * 16 {
+                    data.extend_from_slice(&[11, 22, 33, source]);
+                }
+                data.extend_from_slice(&[4, 0, 4, 0]);
+                data.resize(data.len() + pixels, 0);
+                let entry = super::decode_tex_entry(&data, 4, 4, 0, true).unwrap();
+                assert_eq!(entry.variants.len(), 15);
+                for image in std::iter::once(&entry.image).chain(&entry.variants) {
+                    assert!(image.rgba.chunks_exact(4).all(|p| p == [11, 22, 33, expected]));
+                }
+            }
+        }
+        // cnv_image_32 copies its pixels directly; only palettes are halved.
+        let mut data = vec![3, 0, 0, 0, 4, 0, 4, 0];
+        data.extend([11, 22, 33, 128].repeat(16));
+        let entry = super::decode_tex_entry(&data, 4, 4, 0, false).unwrap();
+        assert!(entry.image.rgba.chunks_exact(4).all(|p| p == [11, 22, 33, 255]));
+    }
+
     /// PSMT8's order is a permutation of a 32 x 16 picture's bytes: every pixel read once, the size kept; a size of
     /// broken blocks is left alone.
     #[test]

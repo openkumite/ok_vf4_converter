@@ -186,15 +186,29 @@ fn is_runtime_variant(name: &str, all: &[String]) -> bool {
     if name.starts_with("s_te") || name.starts_with("grid") {
         return true;
     }
-    if let Some(rest) = name.strip_prefix("t_") {
-        if let Some(i) = rest.rfind("_0") {
-            let (stem, num) = (&rest[..i], &rest[i + 1..]);
-            if num.len() == 2 && num != "00" && num.chars().all(|c| c.is_ascii_digit()) {
-                return all.iter().any(|n| n == &format!("t_{stem}_00"));
-            }
-        }
+    if let Some((stem, n, suffix)) = runtime_variant(name) {
+        return n != 0 && all.iter().any(|s| s == &format!("{stem}_00{suffix}"));
     }
     false
+}
+
+/// Variant index before an optional costume suffix, e.g. Akira's `t_kao_02_1`.
+pub fn runtime_variant(name: &str) -> Option<(&str, u8, &str)> {
+    if !name.starts_with("t_") { return None; }
+    for (i, _) in name.match_indices("_0") {
+        let digits = name.get(i + 1..i + 3)?;
+        let suffix = name.get(i + 3..)?;
+        if digits.bytes().all(|b| b.is_ascii_digit()) && (suffix.is_empty() || suffix.starts_with('_')) {
+            return Some((&name[..i], digits.parse().ok()?, suffix));
+        }
+    }
+    None
+}
+
+/// Face and eyelash expression sets share the same expression index.
+pub fn face_variant(name: &str) -> Option<u8> {
+    let (stem, n, _) = runtime_variant(name)?;
+    matches!(stem, "t_kao" | "t_matuge").then_some(n)
 }
 
 /// Merge several models onto one skeleton. Joints are matched by name (the first model's bind
@@ -551,12 +565,12 @@ mod tests {
 
     #[test]
     fn runtime_variants_keep_defaults() {
-        let all: Vec<String> = ["t_kao_00", "t_kao_01", "t_osage_l_00", "t_osage_l_03", "t_tail", "k_te_r", "s_te_r", "grid1_2", "o_body"]
+        let all: Vec<String> = ["t_kao_00", "t_kao_01", "t_kao_00_1", "t_kao_02_1", "t_matuge_00", "t_matuge_03", "t_osage_l_00", "t_osage_l_03", "t_tail", "k_te_r", "s_te_r", "grid1_2", "o_body"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let dropped: Vec<&str> = all.iter().filter(|n| is_runtime_variant(n, &all)).map(|s| s.as_str()).collect();
-        assert_eq!(dropped, vec!["t_kao_01", "t_osage_l_03", "s_te_r", "grid1_2"]);
+        assert_eq!(dropped, vec!["t_kao_01", "t_kao_02_1", "t_matuge_03", "t_osage_l_03", "s_te_r", "grid1_2"]);
     }
 
     #[test]
