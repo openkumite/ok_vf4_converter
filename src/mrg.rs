@@ -66,6 +66,9 @@ fn kind(m: &[u8]) -> &'static str {
         Some(b"STB\0") => "STB",
         Some(b"TTB\0") => "TTB",
         Some(b"APS\0") => "APS",
+        // Evolution's raw PTI signature also occurs in WINTEX.MRG.
+        // Calling these BIN made the pack omit the shared window/icon atlases.
+        Some(b"\x00\x75\x37\x57") => "PTI",
         _ => "BIN",
     }
 }

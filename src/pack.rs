@@ -17,6 +17,7 @@
 //! assets/stages/<code>.glb          a stage (rigid scenery), its ring floor's height in the manifest
 //! assets/motion/<bank>.json         a motion bank's MOTDAT curves (60 fps Hermite keys, vf4conv's gallery format)
 //! assets/gameplay/*.json            move data, CTRL scripts, reactions, basic motions, collision, physics, CMTR lists
+//! assets/gameplay/input.json        Evolution's motion-branch conditions and hold-counter rules (format 6)
 //! assets/audio/music/<name>.flac    every ADX stream (audio/music.json: each ADX's file and loop start)
 //! assets/audio/se/<bank>/<set>_<seq>.flac  every SP2 bank's Sesq sequence rendered (audio/se.json); which sound id
 //!                                   plays which: gameplay/sounds.json
@@ -26,6 +27,8 @@
 //! assets/ui/sel_cha/<name>.json     the select screen's portraits (OTHER/SEL_CHA_*: DSP + its packed picture, .png)
 //! assets/ui/wallpaper/<wp_nnn>.png  the main menu's wallpapers (OTHER/WP_*.PTI)
 //! assets/ui/scroll/<name>.png       SCROLL's loose pictures (training's _tra_*, windows, fonts, NOW LOADING ...)
+//! assets/ui/text/<name>.json, .png  Evolution FTX_US subset fonts and strings; full-width glyph keys and inline
+//!                                   tags preserved, font pages stacked vertically (custom codes use PUA keys)
 //! assets/video/<name>.avi, .flac     the Sofdec movies (VF4STRMS/*.SFD) as Motion-JPEG and FLAC (manifest `movies`)
 //! assets/gameplay/quest_npcs.json   Quest's 520 NPC players (name, its picture ui/quest_npc/npc_<n>.png, values)
 //! assets/gameplay/hud.json          the in-game HUD: which layout / frame goes where (Console_InGame_*), messages
@@ -45,7 +48,7 @@ use std::sync::Arc;
 
 pub const KIND: &str = "vf4";
 /// The pack's layout and content version (the engine asks to convert again when it is older).
-pub const FORMAT: i64 = 5;
+pub const FORMAT: i64 = 9;
 /// The folder of the files the game reads (its game root).
 pub const ASSETS: &str = "assets";
 
@@ -242,6 +245,11 @@ fn write(ctx: &Ctx, disc: &Path) -> Result<()> {
                     faces.push(json!({"name": name, "file": format!("{stem}.glb"), "rig": format!("{stem}.rig.json")}));
                 }
                 costume.insert("faces".into(), json!(faces));
+                if let Some((m, t)) = assemble::fighter_talking_face(&game, &banks, &dir, ft.dir, ci, code) {
+                    let file = format!("fighters/{}_talking_face.glb", code.to_lowercase());
+                    put(&file, &gltf::model_to_glb(&m, code, &t)?)?;
+                    costume.insert("talking_face".into(), json!(file));
+                }
             }
             costumes.push(Value::Object(costume));
         }
@@ -265,7 +273,21 @@ fn write(ctx: &Ctx, disc: &Path) -> Result<()> {
         let Some((model, texs, _, floor_y, _)) = assemble::arena(&game, &banks, code, prefix) else { continue };
         let file = format!("stages/{}.glb", code.to_lowercase());
         put(&file, &gltf::model_to_glb(&model, name, &texs)?)?;
-        stages.push(json!({"code": code, "name": name, "file": file, "floor_y": floor_y}));
+        let mut stage = json!({"code": code, "name": name, "file": file, "floor_y": floor_y});
+        if game.version == crate::version::Version::EvoUsa
+            && let Some(animation) = crate::stage_texture::export(&game, code)?
+        {
+            for (file, bytes) in animation.files {
+                put(&file, &bytes)?;
+            }
+            let file = format!("stages/{}_animation.json", code.to_lowercase());
+            put(&file, &serde_json::to_vec(&animation.table)?)?;
+            stage
+                .as_object_mut()
+                .context("stage manifest record is not an object")?
+                .insert("animation".into(), json!(file));
+        }
+        stages.push(stage);
     }
     // the stages' effect objects (stages/effects/<file>.glb; gameplay/stage_effects.json: per stage its files and their
     // GID names; the effects themselves are code: stages.json `effects`, docs/stages_evo.md)
@@ -430,6 +452,36 @@ fn write(ctx: &Ctx, disc: &Path) -> Result<()> {
     // Evolution's 2D layouts (SCROLL/*.DSX_GZ, the English ones): `ui/<name>.json` (layout.rs's JSON, each atlas's
     // file) and the atlases `ui/<name>/<atlas>.png`; gameplay/hud.json says which piece goes where in a fight
     ctx.log("[vf4] 2D layouts");
+    if let Some(f) = game.files.iter().find(|f| f.path == "VF4FILES/SEL_SKY.VQM") {
+        let data = game.read(f)?;
+        anyhow::ensure!(data.len() == 60 * (2048 + 256 * 128 / 4), "unexpected selector VQM size");
+        let mut frames = Vec::new();
+        for frame in 0..60 {
+            let path = format!("ui/selector_sky/{frame:03}.png");
+            put(&path, &crate::texture::decode_vqm_frame(&data, 256, 128, frame)?.to_png()?)?;
+            frames.push(path);
+        }
+        put(
+            "ui/selector_sky.json",
+            &serde_json::to_vec(&json!({"format": "vf4evo_vqm", "size": [256, 128], "fps": 30, "loop": true,
+            "frames": frames, "brightness": 130.0 / 128.0, "rect": [0, 0, 512, 256],
+            "source": "SLUS-20616 ts_sel_sky_start 0x1ec400, decode_vq 0x1ecbf0"}))?,
+        )?;
+    }
+    // Keep the original text together with its subset font. FTS layout tags
+    // remain declarative data for OpenKumite's native window renderer.
+    for f in &game.files {
+        let up = f.path.to_ascii_uppercase();
+        let Some(stem) = up.strip_prefix("VF4FILES/FTX_US/").and_then(|s| s.strip_suffix(".FTS")) else { continue };
+        let text = crate::misc::decode_fts(&game.read(f)?).with_context(|| f.path.clone())?;
+        let stem = stem.to_ascii_lowercase();
+        let image = format!("ui/text/{stem}.png");
+        let atlas = text.font.atlas.context("FTS atlas could not be decoded")?;
+        put(&image, &atlas.to_png()?)?;
+        let data = json!({"format": "vf4evo_font_strings", "image": image, "size": [atlas.w, atlas.h],
+            "glyphs": text.font.glyphs, "strings": text.strings});
+        put(&format!("ui/text/{stem}.json"), &serde_json::to_vec(&data)?)?;
+    }
     for f in &game.files {
         let up = f.path.to_ascii_uppercase();
         let Some(stem) = up.strip_prefix("VF4FILES/SCROLL/").and_then(|n| n.strip_suffix(".DSX_GZ")) else { continue };

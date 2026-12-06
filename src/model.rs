@@ -13,7 +13,8 @@
 //!   0x0b T  select texture T
 //!   0x02/03/04/05 N  next batch uses N positions / normals / uvs / colours
 //!   0x0d N  N primitives follow: {u16 kind, u16 count, 8 bytes, indices (u8|u16, pad 4)}
-//!           kind 6/8 = triangle strip, 7/9 = triangle fan (polygon outline, e.g. quads)
+//!           Word indices: kinds 6/7/8/9 = flat / Gouraud / flat textured / Gouraud textured
+//!           polygon outlines. Byte indices: kinds 6/8 are strips, 7/9 are fans.
 //! Streams: pos float4 (w = 0xFFFF<<16 | weight-set), nrm float4|float3,
 //!          uv float4 (STQ)|float2, colour RGBA8 (0x80 = 1.0).
 
@@ -285,10 +286,10 @@ struct Batch {
     /// texture addressing (clamp s, clamp t) from GS CLAMP_1
     clamp: (bool, bool),
     region: [Option<(u16, u16)>; 2],
-    prims: Vec<(bool, Vec<u32>)>, // (is_strip, indices); not a strip = fan
+    prims: Vec<(bool, Vec<u32>)>, // (is_strip, indices)
 }
 
-fn parse_strips(m: &[u8], mut p: usize, end: usize, n: usize, nv: u32, wide: bool) -> Option<(usize, Vec<(bool, Vec<u32>)>)> {
+fn parse_polygons(m: &[u8], mut p: usize, end: usize, n: usize, nv: u32, wide: bool) -> Option<(usize, Vec<(bool, Vec<u32>)>)> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         if p + 12 > end {
@@ -312,21 +313,23 @@ fn parse_strips(m: &[u8], mut p: usize, end: usize, n: usize, nv: u32, wide: boo
             }
             idx.push(v);
         }
-        out.push((kind == 6 || kind == 8, idx));
+        out.push((!wide && (kind == 6 || kind == 8), idx));
         p = data + ((c * ib + 3) & !3);
     }
     Some((p, out))
 }
 
-/// Non-degenerate triangles a list of strips / fans expands to.
+/// Non-degenerate triangles in the selected topology.
 fn real_tris(prims: &[(bool, Vec<u32>)]) -> usize {
     let ok = |a: u32, b: u32, c: u32| a != b && b != c && a != c;
     prims
         .iter()
-        .map(|(_, idx)| {
-            // strips and fans give the same count of non-degenerate windows for this purpose
-            (0..idx.len().saturating_sub(2)).filter(|&t| ok(idx[t], idx[t + 1], idx[t + 2])).count()
-                .max((1..idx.len().saturating_sub(1)).filter(|&t| ok(idx[0], idx[t], idx[t + 1])).count())
+        .map(|(strip, idx)| {
+            if *strip {
+                (0..idx.len().saturating_sub(2)).filter(|&t| ok(idx[t], idx[t + 1], idx[t + 2])).count()
+            } else {
+                (1..idx.len().saturating_sub(1)).filter(|&t| ok(idx[0], idx[t], idx[t + 1])).count()
+            }
         })
         .sum()
 }
@@ -392,8 +395,8 @@ fn parse_object(m: &[u8], s: usize, end: usize, name: String) -> Result<Object> 
                 // Index width (u8 or u16) is not flagged. Small u16 indices also read as valid u8
                 // ones (`0,1,2,3` -> `0,0,1,0`), which only yields degenerate triangles, so when
                 // both widths parse keep the one that produces more real triangles.
-                let narrow = parse_strips(m, p, cmd_end, arg, nv, false);
-                let wide = parse_strips(m, p, cmd_end, arg, nv, true);
+                let narrow = parse_polygons(m, p, cmd_end, arg, nv, false);
+                let wide = parse_polygons(m, p, cmd_end, arg, nv, true);
                 let r = match (narrow, wide) {
                     (Some(a), Some(b)) => Some(if real_tris(&b.1) > real_tris(&a.1) { b } else { a }),
                     (a, b) => a.or(b),
@@ -477,6 +480,10 @@ fn parse_object(m: &[u8], s: usize, end: usize, name: String) -> Result<Object> 
                 prims.last_mut().unwrap()
             }
         };
+        // Evolution put_dc_poly (0x1e5500) dispatches kinds 6..9 to the
+        // flat/Gouraud, untextured/textured polygon readers. All four call
+        // El3D_dc_pnt3/4; El3D_draw_prim_any (0x399034) emits GS primitive 5
+        // (triangle fan). The byte-indexed GL path uses strips for kinds 6/8.
         for (strip, idx) in &b.prims {
             let mut push = |a: u32, b2: u32, c: u32| {
                 if a != b2 && b2 != c && a != c {
@@ -485,8 +492,8 @@ fn parse_object(m: &[u8], s: usize, end: usize, name: String) -> Result<Object> 
             };
             if *strip {
                 for t in 0..idx.len().saturating_sub(2) {
-                    let (a, b2, c) = (idx[t], idx[t + 1], idx[t + 2]);
-                    if t & 1 == 1 { push(b2, a, c) } else { push(a, b2, c) }
+                    let (a, b, c) = (idx[t], idx[t + 1], idx[t + 2]);
+                    if t & 1 == 1 { push(b, a, c) } else { push(a, b, c) }
                 }
             } else {
                 for t in 1..idx.len().saturating_sub(1) {
@@ -516,10 +523,46 @@ mod index_width_tests {
         // one fan of 4 u16 indices (0,1,2,3) followed by an 0xff op, as in Harbor's sky3 band
         let mut m = vec![9u8, 0, 4, 0, 0, 8, 0xce, 4, 0xff, 0, 0, 0];
         m.extend_from_slice(&[0, 0, 1, 0, 2, 0, 3, 0, 0xff, 0, 0, 0]);
-        let narrow = parse_strips(&m, 0, m.len(), 1, 4, false).unwrap();
-        let wide = parse_strips(&m, 0, m.len(), 1, 4, true).unwrap();
+        let narrow = parse_polygons(&m, 0, m.len(), 1, 4, false).unwrap();
+        let wide = parse_polygons(&m, 0, m.len(), 1, 4, true).unwrap();
         assert_eq!(real_tris(&narrow.1), 0);
         assert_eq!(real_tris(&wide.1), 2);
-        assert_eq!(wide.1[0].1, vec![0, 1, 2, 3]);
+        assert_eq!(wide.1[0], (false, vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn both_geometry_formats_cover_a_quad_without_overlap() {
+        for kind in 6u16..=9 {
+            for wide in [false, true] {
+                let mut m = vec![0u8; 0x60];
+                m.extend_from_slice(&[2, 0, 4, 0, 13, 0, 1, 0]);
+                m.extend_from_slice(&kind.to_le_bytes());
+                m.extend_from_slice(&[4, 0]);
+                m.extend_from_slice(&[0; 8]);
+                if wide { m.extend_from_slice(&[0, 0, 1, 0, 2, 0, 3, 0]); }
+                else { m.extend_from_slice(&[0, 1, 2, 3]); }
+                m.extend_from_slice(&[255, 0, 0, 0]);
+                let pos = m.len();
+                let strip = !wide && (kind == 6 || kind == 8);
+                let mut verts = [[0f32, 0., 0., 1.], [2., 0., 0., 1.], [2., 1., 0., 1.], [0., 1., 0., 1.]];
+                if strip { verts.swap(2, 3); }
+                for v in verts {
+                    for x in v { m.extend_from_slice(&x.to_le_bytes()); }
+                }
+                for (k, off) in [0x60, pos, m.len(), m.len(), m.len()].into_iter().enumerate() {
+                    m[k * 4..k * 4 + 4].copy_from_slice(&(off as u32).to_le_bytes());
+                }
+                let object = parse_object(&m, 0, m.len(), "quad".into()).unwrap();
+                let expected = if strip { [[0, 1, 2], [2, 1, 3]] } else { [[0, 1, 2], [0, 2, 3]] };
+                assert_eq!(object.prims[0].tris, expected, "kind {kind}, wide {wide}");
+                let area: f32 = object.prims[0].tris.iter().map(|t| {
+                    let [a, b, c] = t.map(|i| object.verts[i as usize].pos);
+                    let twice_area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    assert!(twice_area > 0., "reversed triangle: kind {kind}, wide {wide}");
+                    twice_area * 0.5
+                }).sum();
+                assert_eq!(area, 2.);
+            }
+        }
     }
 }

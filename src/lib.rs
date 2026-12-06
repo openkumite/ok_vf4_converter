@@ -10,6 +10,8 @@ pub mod cmtr;
 pub mod cricmp;
 pub mod movie;
 pub mod mrg;
+pub mod sand;
+pub mod stage_texture;
 pub mod version;
 
 #[allow(clippy::all, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]

@@ -164,6 +164,30 @@ Defaults issued outside the VM (0x19a2b8, 0x19a5b8) when no command matched [V]:
 | direction held | `0x02000000 \| table[0x390b18][dir] \| (down ? 0x80000 : 0)`: walk |
 | G held | `0x04000000` stand guard, or `0x04010000` with down (crouch guard) |
 
+### Evolution input tables (SLUS-20616)
+
+Pack format 6 adds `assets/gameplay/input.json`, emitted by
+`fightdata::parse_input_evo` during gameplay assembly. It contains the 54
+`conditions` triples at VA `0x548960` and 16 `holds` triples at `0x3e86b0`,
+with format tag `vf4evo_input` and source addresses. The reader is
+`rct_select_mhsub` at `0x1ee840`; its hold comparison starts at `0x1eeba0`.
+Thresholds are inclusive and are the low 16 bits of a branch record's `mask`.
+
+These tables were compared with live PCSX2 2.8.2 memory on 2026-12-05.
+Aoi's `AOI_TENCHI_KAMAE`, while holding G+P+K, branches to
+`AOI_TENCHI_HAIMEN_L` on up, `AOI_TENCHI_HAIMEN_R` on down, and
+`AOI_TENCHI_KAMAE_EN` on release, starting the new animation at frame 1.
+This validates those transitions, not the complete branch-list interpreter
+or throw-escape buffering.
+
+Evolution's button counters count subsets independently: holding G+P+K
+increments P, K, G, PK, PG, KG and PKG counters together. Sampling at
+`0x1f57d0..0x1f5a6c` retains a counter on the first release frame, clears
+it on the following frame, and restarts at 1 when pressed again after a
+one-frame gap. Live checks at context `0x732500`, counters `+0x30..0x3e`
+and events `+0x42`, confirmed held events `0x5554`, release `0xaaa8`,
+then zero for a G+P+K sequence.
+
 ## 5. Notation details the engine needs [V]
 - F/B selectors follow `F+0x18 bit5` (body facing), not the opponent. In back-turned scripts
   (`F+0x1ec bit0`), script "6" is away from the opponent. The dumper flips these to
