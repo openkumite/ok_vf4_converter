@@ -590,5 +590,8 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
         "fingerprint": format!("{hash:016x}"),
         "fighters": fighter_list, "stages": stages, "movies": movies,
     });
-    ctx.out.write("manifest.json", serde_json::to_string_pretty(&manifest)?.as_bytes())
+    let manifest = serde_json::to_string_pretty(&manifest)?;
+    // The runtime root is self-contained when served or opened in a browser.
+    ctx.out.write(&format!("{ASSETS}/manifest.json"), manifest.as_bytes())?;
+    ctx.out.write("manifest.json", manifest.as_bytes())
 }

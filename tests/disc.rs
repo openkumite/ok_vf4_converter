@@ -494,6 +494,10 @@ fn evolution_pack() {
         )
         .unwrap();
         let m: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("assets/manifest.json")).unwrap(),
+            std::fs::read(out.join("manifest.json")).unwrap()
+        );
         assert_eq!(m["fighters"].as_array().unwrap().len(), 16);
         // Evolution's 30 and VF4's 14 it keeps for the VS select's old versions (stages.json's `<code>_OLD`)
         assert_eq!(m["stages"].as_array().unwrap().len(), 44);
