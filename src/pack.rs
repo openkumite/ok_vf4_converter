@@ -155,9 +155,18 @@ pub fn convert(ctx: &Ctx, disc: &Path) -> Result<()> {
     })?
 }
 
+/// Convert a host-opened disc (including browser OPFS streams).
+pub fn convert_disc(ctx: &Ctx, disc: ok_converter_common::disc::Disc) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_game(ctx, Game::from_disc(disc)?)))
+        .map_err(|_| anyhow!("the disc's data is not as expected"))?
+}
+
 fn write(ctx: &Ctx, disc: &Path) -> Result<()> {
     ctx.log(&format!("[vf4] opening {}", disc.display()));
-    let game = Game::open(disc)?;
+    write_game(ctx, Game::open(disc)?)
+}
+
+fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
     ctx.log(&format!("[vf4] {}: {} files", game.version.name(), game.files.len()));
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut put = |path: &str, data: &[u8]| -> Result<()> {
