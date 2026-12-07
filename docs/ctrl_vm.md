@@ -65,6 +65,15 @@ states flagged in F+0x24.
 - the entry 6 pointer table (last `header` bytes of a section) is decoded as instructions (bogus
   negative/high ops at section ends).
 
+These are historical VF4 findings. The parser now retains those operand
+words and separates the entry-6 table. Evolution uses a different extension
+table (`SLUS_206.16`, 0x548820): opcode 73 is `rctc_nage_change` (0x1ef000),
+12 bytes containing a replacement throw request at +4 and a continuation
+pointer at +8; opcode 74 is the four-byte `rctc_com_clear2` (0x1ef030).
+Its move-number handlers are 75–77. `parse_ctrl_evo` selects this layout,
+while `parse_ctrl` preserves the original VF4 layout. The real-disc Aoi
+regression checks all four throw changes and their null continuations.
+
 Instruction word 0 (as in the JSON): `op = s8 byte0`, `imm = [b1, b2, b3]`,
 `imm8 = b1` (signed where noted), `imm16 = b2 | b3<<8` (= `pad_bits` for ops 4..9; signed for
 op 68), `args = u32 words 1..n`. Ops >= 75 stop the interpreter (`while op < 0x4b`) [V].

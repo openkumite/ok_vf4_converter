@@ -52,3 +52,24 @@ pair of `cpu_mode_data_tbl`): `stage_no` and `current_stgsnd` are the record's (
 The old versions (vf4conv11, re/py/arc11.py: the stage written into the arcade courses' first pair): OLD ROME (33),
 OLD NYC (34) and OLD NOH (44) load with their own sound records, music 3207 / 3208 / 3219 (`colosseum`, `city`,
 `shrine`.adx through `se_ps2_add_list`) and wall sounds 899 / 883 / none, as stages.json's.
+
+## Camera-distance fence pass [V, disassembly]
+`disp_stage_fence` 0x291270–0x2913dc chooses the group in
+`fence_groups.normal/free_training`. NYC, CAS, SUI, WAV, TRA1, HBR, CAV,
+CAS_OLD, SUI_OLD, HBR_OLD, CAV_OLD and ARE_OLD use group 0; TRA2 and
+NYC_OLD use group 1. SUI uses group 5 in Free Training (main mode 3,
+submode 4–6). Other stages have no static fence group in this pass.
+ROM/YAM's separate effect fences are not static stage groups.
+The alpha-light opacity is distance dependent, including for opaque posts;
+it cannot be inferred from a material's texture alpha or glTF alpha mode.
+
+## Mode-dependent geometry [V, disassembly]
+`display_groups.normal/free_training` includes both normal and static fence
+groups for NYC, CAS, SUI, UMI, DJO, GDN, NOH, CAS_OLD and UMI_OLD.
+`disp_stage` dispatches through 0x557c80. SUI's normal groups 0/1/2 are
+replaced by 3/4/5 in Free Training; using the training set in a normal match
+selects the wrong aquarium enclosure. DJO similarly changes 1/2 to 3,
+GDN 0/1 to 2, and NOH 0 to 2. NYC adds group 2; CAS adds group 3;
+CAS_OLD replaces group 1 with 3; UMI/UMI_OLD add group 1.
+The field is null for stages whose additional effect, reflection or dynamic
+flag passes need separate treatment. It is not a complete rendering recipe.

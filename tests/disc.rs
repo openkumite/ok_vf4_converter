@@ -54,6 +54,10 @@ fn evolution_disc() {
     // every bank's motions through MOTDAT_EP's index, as many as the executable's bank table gives it
     let read = |p: &str| g.read(g.files.iter().find(|f| f.path == p).unwrap_or_else(|| panic!("no {p}"))).unwrap();
     let banks = ok_vf4_converter::charlogic::motion_banks(Version::EvoUsa);
+    let common_names = ok_vf4_converter::charlogic::parse_motion_names(&read("VF4FILES/MOTDAT_MASK_CMN.BIN")).unwrap();
+    assert_eq!(common_names.len(), 1028);
+    assert_eq!(common_names[0], "NULL");
+    assert_eq!(common_names[1027], "DMY_DUR_BPK_MISS");
     let files: Vec<(String, Vec<u8>)> =
         banks.iter().map(|b| (b.key.to_string(), read(&format!("VF4FILES/MOTDAT_MASK_{}.BIN", b.key)))).collect();
     let ep = read("VF4FILES/MOTDAT_EP.BIN");
@@ -419,6 +423,9 @@ fn evolution_disc() {
     let names = ok_vf4_converter::charlogic::GlobalMotionNames::new();
     let r = ok_vf4_converter::charlogic::parse_reaction_tables(&elf, &names, Version::EvoUsa).unwrap();
     assert_eq!(r["tables"].as_array().unwrap().len(), 80);
+    assert_eq!(r["specials"]["td_normal"], serde_json::json!([521, 684, 311, 683]));
+    // The grounded-lariat flag belongs to the request and must survive export.
+    assert_eq!(r["tables"][33]["groups"][12][0], 0x10204);
     let b = ok_vf4_converter::charlogic::parse_basic_motions(&elf, &names, Version::EvoUsa).unwrap();
     // Goh's first basic motion (stand) lies in his bank (0x1682..0x17c6)
     let stand = b["characters"][14]["tables"][0][0].as_u64().unwrap();
@@ -429,6 +436,17 @@ fn evolution_disc() {
         "NYC": {"summary": {"kind": "walled", "walls": {"count": 24, "enabled": 16, "top_y": 5.8, "bottom_y": 4.0}}}}});
     let s = ok_vf4_converter::fightdata::parse_stages_evo(&elf, &col).unwrap();
     let st = &s["stages"];
+    // disp_stage_fence: TRA1's glass/posts share the alpha-light pass;
+    // TRA2 selects group 1. SUI uses group 5 only in Free Training.
+    assert_eq!(st[7]["fence_groups"], serde_json::json!({"normal": 0, "free_training": 0}));
+    assert_eq!(st[8]["fence_groups"], serde_json::json!({"normal": 1, "free_training": 1}));
+    assert_eq!(st[3]["fence_groups"], serde_json::json!({"normal": 0, "free_training": 5}));
+    assert!(st[0]["fence_groups"]["normal"].is_null()); // separate breakable-fence effects
+    assert_eq!(st[3]["display_groups"], serde_json::json!({"normal": [0, 1, 2], "free_training": [3, 4, 5]}));
+    assert_eq!(st[16]["display_groups"], serde_json::json!({"normal": [1, 2], "free_training": [3]}));
+    assert_eq!(st[21]["display_groups"], serde_json::json!({"normal": [0], "free_training": [2]}));
+    assert_eq!(st[35]["display_groups"], serde_json::json!({"normal": [0, 1, 2], "free_training": [0, 2, 3]}));
+    assert!(st[0]["display_groups"].is_null()); // dynamic arena flags are a separate rule
     assert_eq!(
         (&st[0]["code"], &st[0]["light"], &st[0]["bgm"]["file"]),
         (&"ROM".into(), &"SN_ROM".into(), &"adx/vf41b16.adx".into())
