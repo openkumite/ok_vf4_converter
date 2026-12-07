@@ -77,8 +77,8 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
     };
     let mut cameras = Vec::new();
     // pose_sicam_tbl ends at CAMERA_CAS_01_frame (0x4217b0).
-    for id in 0..288 {
-        let at = e.u32(0x421330 + id * 4)? as usize;
+    for id in 0..490 {
+        let at = e.u32(if id < 288 { 0x421330 + id * 4 } else { 0x3f9c40 + (id - 288) * 4 })? as usize;
         let channels = e.u32(at)? as usize;
         let defaults = e.u32(at + 4)? as usize;
         let timing = e.u32(at + 8)? as usize;
@@ -95,11 +95,11 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
                 let count = e.i16(curve)? as u16 as usize;
                 if count == 0 || count > 1024 { bail!("bad camera key count {id}/{axis}"); }
                 let keys_at = e.u32(curve + 4)? as usize;
-                let mut last = -1;
+                let mut last = i32::from(i16::MIN) - 1;
                 for k in 0..count {
                     let key = keys_at + k * 8;
                     let frame = e.i16(key)?;
-                    if frame < 0 || i32::from(frame) <= last { bail!("unordered camera keys {id}/{axis}"); }
+                    if i32::from(frame) <= last { bail!("unordered camera keys {id}/{axis}"); }
                     last = i32::from(frame);
                     keys.push(json!([frame, half(key + 2)?, half(key + 4)?, half(key + 6)?]));
                 }
@@ -107,6 +107,21 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
             curves.push(json!({"default": half(defaults + axis * 2)?, "keys": keys}));
         }
         cameras.push(json!({"start": start, "end": end, "flags": e.u32(at + 12)?, "channels": curves}));
+    }
+    let throws = cameras.split_off(288);
+    // Entrance pairs immediately precede the winner table: three motion/camera
+    // alternatives per character (SLUS_206.16 0x5703a0, 12 bytes per fighter).
+    let mut intros = Vec::new();
+    for character in 0..17 {
+        let mut poses = Vec::new();
+        for slot in 0..3 {
+            let at = 0x5703a0 + character * 12 + slot * 4;
+            let motion = e.i16(at)? as u16;
+            let camera = e.i16(at + 2)?;
+            if camera < -1 || camera >= cameras.len() as i16 { bail!("bad entrance camera {camera}"); }
+            poses.push(json!({"motion": motion, "camera": camera}));
+        }
+        intros.push(poses);
     }
     let mut winners = Vec::new();
     for character in 0..17 {
@@ -120,8 +135,8 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
         }
         winners.push(poses);
     }
-    Ok(json!({"format": "vf4evo_cameras", "cameras": cameras, "winners": winners,
-        "source": {"boot": "SLUS_206.16", "curves": 0x421330, "winners": 0x570490,
+    Ok(json!({"format": "vf4evo_cameras", "cameras": cameras, "throws": throws, "winners": winners, "intros": intros,
+        "source": {"boot": "SLUS_206.16", "curves": 0x421330, "throw_curves": 0x3f9c40, "winners": 0x570490, "intros": 0x5703a0,
             "evaluate": 0x2a9580, "transform": 0x214fa8}}))
 }
 

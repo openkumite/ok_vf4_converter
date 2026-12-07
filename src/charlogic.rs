@@ -379,6 +379,10 @@ fn timeline_layout(t: u32, evo: bool) -> Layout {
         (28, true) => ("clear_bit_28", 4, &[("bit", 2, U16)]),
         (29, true) => ("set_bit_2c", 4, &[("bit", 2, U16)]),
         (30, true) => ("clear_bit_2c", 4, &[("bit", 2, U16)]),
+        // pp_si_camera (0x1fddc0) reads all eight bytes: truncating this to
+        // the generic four-byte record loses the camera bank and end frame.
+        (17, true) => ("camera", 8, &[("camera", 2, I16), ("bank", 4, U8), ("end_frame", 6, I16)]),
+        (16, true) => ("camera_reset", 2, &[]),
         // `pp_face` 0x1fe090: 1 a 10-frame face (t_kao_01), 2 the face t_kao_02 until a 0 (gameplay/faces.json);
         // `pp_eye` 0x1fce10: F+0x519 = the byte
         (14, true) => ("face", 4, &[("face", 2, I16)]),

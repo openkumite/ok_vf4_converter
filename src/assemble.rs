@@ -69,7 +69,7 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
         push(&mut items, "facial_animation.json", &facial, "Facial animation rig".into(), "faces",
             "33-node face rig and per-costume deformation corrections".into(), "SLUS_206.16".into())?;
         let cameras = fightdata::parse_cameras_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
-        push(&mut items, "cameras.json", &cameras, "Winner cameras".into(), "cameras",
+        push(&mut items, "cameras.json", &cameras, "Entrance, throw and winner cameras".into(), "cameras",
             "authored eye, target, roll and FOV Hermite curves and per-character victory motion mappings".into(), "SLUS_206.16".into())?;
         let input = fightdata::parse_input_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
         push(&mut items, "input.json", &input, "Motion branch input".into(), "input",
