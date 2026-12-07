@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 pub const KIND: &str = "vf4";
 /// The pack's layout and content version (the engine asks to convert again when it is older).
-pub const FORMAT: i64 = 9;
+pub const FORMAT: i64 = 11;
 /// The folder of the files the game reads (its game root).
 pub const ASSETS: &str = "assets";
 

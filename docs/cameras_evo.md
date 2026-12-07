@@ -1,4 +1,4 @@
-# Evolution authored winner cameras
+# Evolution authored cameras
 
 SLUS_206.16: `pose_sicam_tbl` at 0x421330 has 288 pointers to
 16-byte records: channel-pointer table, half-float defaults, float start/end
@@ -20,3 +20,14 @@ no guest instructions execute. Disc-backed tests cover table identities,
 key ordering and truncated input. Live camera-work comparison lives in
 OpenKumite tests/evo_ps2_winner_camera.json. Stage-specific alternate tracks
 selected by change_pose_camera remain a follow-up.
+
+Pack format 11 additionally exports all 202 `nagerare_sicam_tbl` tracks
+(0x3f9c40) as `throws`. Signed key times are preserved: some authored
+tracks begin before frame zero. Timeline type 17 (`pp_si_camera`,
+0x1fddc0) is eight bytes, containing frame, paired camera index, bank and
+end frame; type 16 resets to the normal camera. The former four-byte
+fallback truncated the bank and end frame. Bank 1 uses twice the event
+index plus the native screen-side/mirror variant. Throw curves transform
+through the receiving fighter's model, clamp the target to the stage floor
+and the eye to at least one metre above it. Basic throws without camera
+events retain the procedural tracking camera.
