@@ -18,8 +18,8 @@
 //! `i` or `f` plus a byte offset are undecoded; see NOTES.md for what is verified.
 
 use crate::util::{cstr, f32le, u16le, u32le};
-use anyhow::{bail, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Result, bail};
+use serde_json::{Map, Value, json};
 
 /// Character ids used by the engine (order of the per-character tables in the ELF,
 /// e.g. the cttr_*.bin pointers at VA 0x39dd38 and the command lists at VA 0x3e2ad0).
@@ -108,11 +108,7 @@ impl MotionBank {
     /// VFX_TD_NORMAL); the other banks start at `first`. MOTHEAD tables start at `first` (COMMON's
     /// entry 0 is id 1), so MOTHEAD parsing skips the leading NULL name.
     pub fn id_base(&self) -> u32 {
-        if self.first == 1 {
-            0
-        } else {
-            self.first
-        }
+        if self.first == 1 { 0 } else { self.first }
     }
 }
 
@@ -132,31 +128,31 @@ fn rd_u32(d: &[u8], o: usize) -> Result<u32> {
     Ok(u32le(d, o))
 }
 fn fnum(v: f32) -> Value {
-    if v.is_finite() {
-        json!((v as f64 * 1e6).round() / 1e6)
-    } else {
-        Value::Null
-    }
+    if v.is_finite() { json!((v as f64 * 1e6).round() / 1e6) } else { Value::Null }
 }
 
 // ---------------------------------------------------------------------------------
 // Motion names
 // ---------------------------------------------------------------------------------
 
-/// `MOTDAT_MASK_<CHAR>.BIN`: u32 count followed by `count` NUL-terminated names.
+/// `MOTDAT_MASK_<CHAR>.BIN`: u32 count followed by NUL-terminated names.
+/// COMMON/CMN additionally has an uncounted leading `NULL` name, retained
+/// here because its name indices are the global motion IDs.
 pub fn parse_motion_names(mask: &[u8]) -> Result<Vec<String>> {
     let n = rd_u32(mask, 0)? as usize;
     if n > 100_000 {
         bail!("implausible motion count {n}");
     }
     let mut o = 4;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        if o >= mask.len() {
-            bail!("motion name table truncated");
-        }
-        let s = cstr(mask, o);
-        o += s.len() + 1;
+    let count = n + usize::from(n != 0 && mask.get(4..9) == Some(b"NULL\0"));
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end = mask
+            .get(o..)
+            .and_then(|tail| tail.iter().position(|b| *b == 0))
+            .ok_or_else(|| anyhow::anyhow!("motion name table truncated"))?;
+        let s = String::from_utf8_lossy(&mask[o..o + end]).into_owned();
+        o += end + 1;
         out.push(s);
     }
     Ok(out)
@@ -219,6 +215,17 @@ type Layout = (&'static str, usize, &'static [(&'static str, usize, F)]);
 fn setup_layout(t: u32, evo: bool) -> Layout {
     use F::*;
     match (t, evo) {
+        // smd_kind4 writes all 32 bits to F+0x2c. Keep the old low-word
+        // field for existing consumers, alongside the complete flag word.
+        (26, true) => ("state_flags_c", 4, &[("flags", 0, X32), ("u16_0", 0, U16)]),
+        // smd_next (0x1ffb60): a 32-bit request followed by the rotation
+        // counter limit, alternate motion and signed increment. It is not
+        // three 16-bit motion ids (which discarded the request flags).
+        (0, true) => (
+            "next_motion",
+            10,
+            &[("next", 0, X32), ("limit", 4, U16), ("alternate", 6, Motion16), ("increment", 8, I16)],
+        ),
         // read by `rcc_sabaki_check` 0x1f7030 (docs/charlogic.md 2.1.2): the attack classes it catches, the catcher's
         // motion (a type 6 one: a throw) or else the attacker's, by the attack's side, and the catcher's follow request
         (30, true) => (
@@ -237,11 +244,30 @@ fn setup_layout(t: u32, evo: bool) -> Layout {
         (32, true) => ("kao_muke", 2, &[("u8_0", 0, U8)]),
         (33, true) => ("smooth", 2, &[("x16_0", 0, U16)]),
         (34, true) => ("ride_on", 4, &[("f32_0", 0, F32)]),
+        // smd_attack_sound retains this list for snd_req_rob_act. These
+        // are contact-triggered records, not frame-timed sounds.
+        (35, true) => ("attack_sound", 12, &[("sound_kind", 0, I8), ("sound_id", 4, U32), ("result_mask", 8, X32)]),
         // `smd_kabe_damage` 0x1ff200: F+0x300 / 0x302
         (36, true) => ("kabe_damage", 4, &[("i16_0", 0, I16), ("i16_2", 2, I16)]),
         (38, true) => ("mc_kind", 2, &[("u16_0", 0, U16)]),
         (39, true) => ("rot_num", 2, &[("u8_0", 0, I8)]),
-        (35 | 37 | 40, true) => ("evo_no_data", 0, &[]),
+        (37, true) => ("evo_no_data", 0, &[]),
+        // smd_resist itself is empty, but rcc_resist_check (0x1f6de0)
+        // reads this record on contact. Treating it as empty discarded
+        // Wolf's hit resistance and the attacker's temporary slowdown.
+        (40, true) => (
+            "resist",
+            16,
+            &[
+                ("mask", 0, X32),
+                ("damage_floor", 4, I8),
+                ("damage_limit", 5, I8),
+                ("damage_percent", 6, I8),
+                ("reject_knockdown", 7, I8),
+                ("slow_frames", 8, I8),
+                ("slow_rate", 12, F32),
+            ],
+        ),
         (t, _) => match t {
             0 => ("next_motion", 6, &[("motion_a", 0, Motion16), ("motion_b", 2, Motion16), ("motion_c", 4, Motion16)]),
             1 => ("attack_window", 6, &[("hit_start", 0, U16), ("hit_end", 2, U16), ("recovery_end", 4, I16)]),
@@ -311,7 +337,9 @@ fn setup_layout(t: u32, evo: bool) -> Layout {
                 ],
             ),
             7 => ("thrown", 8, &[("u16_0", 0, U16), ("x16_2", 2, U16), ("u16_4", 4, U16), ("u16_6", 6, U16)]),
-            8 => ("push", 16, &[("u16_0", 0, U16), ("f32_4", 4, F32), ("f32_8", 8, F32), ("f32_12", 12, F32)]),
+            // smd_target (Evolution 0x1ff720): airtime, opponent-relative
+            // landing offset and gravity adjustment, not a ground push.
+            8 => ("jump_target", 16, &[("u16_0", 0, U16), ("f32_4", 4, F32), ("f32_8", 8, F32), ("f32_12", 12, F32)]),
             9 => ("a9", 8, &[("u16_0", 0, U16), ("u16_2", 2, U16), ("f32_4", 4, F32)]),
             10 => ("link", 12, &[("u32_0", 0, U32), ("u32_4", 4, U32), ("motion", 8, Motion32)]),
             11 => (
@@ -373,6 +401,12 @@ fn timeline_layout(t: u32, evo: bool) -> Layout {
     match (t, evo) {
         // Evolution's `pp_set_mk2` .. `pp_clr_mk4` (pp_tbl 0x3e88b0): set / clear bit `bit` of F+0x24 / 0x28 / 0x2c
         // (F+0x24 bit 23 = the sabaki window, docs/charlogic.md 2.1.2)
+        // pp_turn (0x1fe560) accumulates a signed F+0x2e4 angle and
+        // enables motion flag 0x100; it is not an unidentified byte field.
+        (3, true) => ("turn", 4, &[("value", 2, I16)]),
+        // pp_revise controls automatic facing (F+0x33); mode zero locks
+        // the current heading, rather than describing an unknown state.
+        (10, true) => ("revise", 4, &[("mode", 2, I16)]),
         (25, true) => ("set_bit_24", 4, &[("bit", 2, U16)]),
         (26, true) => ("clear_bit_24", 4, &[("bit", 2, U16)]),
         (27, true) => ("set_bit_28", 4, &[("bit", 2, U16)]),
@@ -389,6 +423,37 @@ fn timeline_layout(t: u32, evo: bool) -> Layout {
         (41, true) => ("eye", 4, &[("eye", 2, U8)]),
         // pp_fall 0x1fd070: lower the anchor until the authored end frame.
         (38, true) => ("fall", 4, &[("end_frame", 2, I16)]),
+        // pp_chk_nage (0x1fd650): the tackle's repeated range/eligibility
+        // checks are 16 bytes, not opaque 32-byte records.
+        (23, true) => (
+            "throw_check",
+            16,
+            &[("alignment", 2, U16), ("motion", 4, Motion16), ("eligibility", 8, X32), ("reach", 12, F32)],
+        ),
+        // pp_target (0x1fd7c0) reads through +0x1c. The old four-byte
+        // fallback discarded wall/opponent targeting and jump velocity.
+        (22, true) => (
+            "target",
+            32,
+            &[
+                ("end_frame", 2, I16),
+                ("flags", 4, U16),
+                ("min_distance", 8, F32),
+                ("max_distance", 12, F32),
+                ("offset_x", 16, F32),
+                ("offset_z", 20, F32),
+                ("distance_offset", 24, F32),
+                ("vertical_speed", 28, F32),
+            ],
+        ),
+        (40, true) => ("reset_speed", 2, &[]),
+        // pp_kamae_change (0x1fd220): selects both the basic motion table
+        // and CTRL section; this is distinct from pp_mirror's lead leg.
+        (34, true) => ("style", 4, &[("style", 2, I16)]),
+        // pp_drink / pp_drink_off / pp_en_drink_off (0x1fdb50..0x1fdd1c).
+        (19, true) => ("drink", 4, &[("amount", 2, I8)]),
+        (20, true) => ("drink_loss", 4, &[("condition", 2, U8), ("amount", 3, I8)]),
+        (21, true) => ("opponent_drink_loss", 4, &[("condition", 2, U8), ("amount", 3, I8)]),
         (t, _) => match t {
             0 => ("random_branch", 8, &[("modulus", 2, I8), ("threshold", 3, I8), ("motion", 4, Motion32)]),
             1 => ("sound", 4, &[("sound_id", 2, I16)]),
@@ -440,11 +505,7 @@ fn decode_fields(
             }
             F::Motion16 => {
                 let v = rd_u16(d, p)?;
-                if v == 0xffff || v == 0 {
-                    json!(v as i16)
-                } else {
-                    names.ref_json(v as u32)
-                }
+                if v == 0xffff || v == 0 { json!(v as i16) } else { names.ref_json(v as u32) }
             }
             F::Motion32 => {
                 let v = rd_u32(d, p)?;
@@ -558,6 +619,13 @@ fn mothead(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotio
                     r.insert("raw".into(), json!(raw_hex(data, q, size)));
                 }
                 match t {
+                    10 => {
+                        // search_shift_data_adr selects by result bits;
+                        // rob_action reads a signed frame at +4, not the
+                        // whole packed word. Keep raw fields for old readers.
+                        r.insert("result_mask".into(), r["u32_0"].clone());
+                        r.insert("frame".into(), json!(rd_u16(data, q + 4)? as i16));
+                    }
                     1 => {
                         summary.insert("hit_start".into(), r["hit_start"].clone());
                         summary.insert("hit_end".into(), r["hit_end"].clone());
@@ -588,6 +656,12 @@ fn mothead(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotio
             for (q, t) in read_pair_list(data, pb)? {
                 let q = q as usize;
                 let (tn, size, fields) = timeline_layout(t, evo);
+                if evo && matches!(t, 19..=21) {
+                    anyhow::ensure!(
+                        q.checked_add(size).is_some_and(|end| end <= data.len()),
+                        "truncated Evolution drink record"
+                    );
+                }
                 let mut r = Map::new();
                 r.insert("type".into(), json!(t));
                 r.insert("kind".into(), json!(tn));
@@ -657,7 +731,7 @@ fn mothead(data: &[u8], names: &[String], first_id: u32, all_names: &GlobalMotio
 // ---------------------------------------------------------------------------------
 
 /// Instruction size and pointer-word indices for opcodes 1..=68, transcribed from the
-/// relocator's handler table at VA 0x516060. Opcodes outside 1..=68 are 4 bytes.
+/// relocator's handler table at VA 0x516060, plus the move-number handlers.
 fn ctrl_op_shape(op: i32) -> (usize, &'static [usize]) {
     const A: (usize, &[usize]) = (8, &[1]); // 0x198078
     const B: (usize, &[usize]) = (8, &[]); // 0x19808c
@@ -671,7 +745,7 @@ fn ctrl_op_shape(op: i32) -> (usize, &'static [usize]) {
     ];
     match op {
         1..=68 => T[(op - 1) as usize],
-        73 | 74 => (8, &[]), // docs/ctrl_vm.md: the handlers advance 8 bytes
+        73 | 74 | 76 | 77 => (8, &[]), // Evolution 0x1eeed0 / 0x1eee30 also read u16 at +4
         _ => (4, &[]),
     }
 }
@@ -717,7 +791,7 @@ pub fn ctrl_op_name(op: i32) -> Option<&'static str> {
         "req_dist_le",
         "req_dist_ge",
         "req_5a",
-        "motion_if_meter",
+        "jump_attack",
         "req_acc_bit",
         "req_acc_nbit",
         "if_acc_any",
@@ -755,11 +829,26 @@ pub fn ctrl_op_name(op: i32) -> Option<&'static str> {
         "cmd_id_if",
         "cmd_id_sel",
     ];
-    usize::try_from(op).ok().and_then(|i| N.get(i)).copied()
+    match op {
+        75 => Some("evo_cmd_id"),
+        76 => Some("evo_cmd_id_if"),
+        77 => Some("evo_cmd_id_sel"),
+        _ => usize::try_from(op).ok().and_then(|i| N.get(i)).copied(),
+    }
 }
 
 /// Parse a `CTRL_*.BIN` / `CTTR_*.BIN` controller script.
 pub fn parse_ctrl(data: &[u8], names: &GlobalMotionNames) -> Result<Value> {
+    parse_ctrl_version(data, names, false)
+}
+
+/// Evolution adds throw-selection and command-clear handlers before its
+/// move-number opcodes (SLUS-20616 interpreter table 0x548820).
+pub fn parse_ctrl_evo(data: &[u8], names: &GlobalMotionNames) -> Result<Value> {
+    parse_ctrl_version(data, names, true)
+}
+
+fn parse_ctrl_version(data: &[u8], names: &GlobalMotionNames, evolution: bool) -> Result<Value> {
     let mut bounds = Vec::new();
     loop {
         let v = rd_u32(data, bounds.len() * 4)?;
@@ -795,13 +884,23 @@ pub fn parse_ctrl(data: &[u8], names: &GlobalMotionNames) -> Result<Value> {
         while p < code_end {
             let w = rd_u32(data, p)?;
             let op = (w & 0xff) as u8 as i8 as i32;
-            let (mut sz, ptrs) = ctrl_op_shape(op);
+            let (mut sz, ptrs) = match (evolution, op) {
+                (true, 73) => (12, &[2][..]), // rctc_nage_change: throw, continuation
+                (true, 74) => (4, &[][..]),   // rctc_com_clear2
+                _ => ctrl_op_shape(op),
+            };
             sz = sz.min(code_end - p);
             starts.insert(p);
             let mut ins = Map::new();
             ins.insert("off".into(), json!(p));
             ins.insert("op".into(), json!(op));
-            if let Some(n) = ctrl_op_name(op) {
+            let name = match (evolution, op) {
+                (true, 72) => Some("clear_jump_follow"),
+                (true, 73) => Some("change_throw"),
+                (true, 74) => Some("clear_command"),
+                _ => ctrl_op_name(op),
+            };
+            if let Some(n) = name {
                 ins.insert("name".into(), json!(n));
             }
             let b1 = (w >> 8) & 0xff;
@@ -847,6 +946,31 @@ pub fn parse_ctrl(data: &[u8], names: &GlobalMotionNames) -> Result<Value> {
 // ---------------------------------------------------------------------------------
 // SMOOTH
 // ---------------------------------------------------------------------------------
+
+/// Evolution recovery poses use 16 records of 23 matrices and two scalars.
+/// `mot_calc_ctrl` uses a 0x5c8-byte stride. Some final slots are debug fill.
+pub fn parse_smooth_evo(data: &[u8]) -> Result<Value> {
+    const STRIDE: usize = 0x5c8;
+    const NODES: [u8; 23] = [1, 2, 4, 7, 8, 9, 12, 16, 17, 20, 25, 26, 30, 31, 33, 37, 38, 40, 41, 42, 43, 44, 45];
+    anyhow::ensure!(data.len() == 16 * STRIDE, "invalid Evolution SMOOTH length {}", data.len());
+    let mut poses = Vec::new();
+    for record in data.chunks_exact(STRIDE) {
+        let available = !record[..23 * 64].chunks_exact(4).any(|w| w == [0xcd, 0xcd, 0xcd, 0xcd]);
+        if !available {
+            poses.push(Value::Null);
+            continue;
+        }
+        let matrices: Vec<Vec<f32>> =
+            (0..23).map(|i| (0..16).map(|k| f32le(record, i * 64 + k * 4)).collect()).collect();
+        let scalars = [f32le(record, 1472), f32le(record, 1476)];
+        anyhow::ensure!(
+            matrices.iter().flatten().chain(&scalars).all(|v| v.is_finite()),
+            "non-finite Evolution recovery pose"
+        );
+        poses.push(json!({"matrices": matrices, "scalars": scalars}));
+    }
+    Ok(json!({"format": "vf4_evo_smooth", "nodes": NODES, "blend_frames": 9, "poses": poses}))
+}
 
 /// `SMOOTH_<CHAR>.BIN`: flat array of 4x4 f32 matrices (64 bytes each, translation in
 /// elements 12..14, element 15 = 1). All 14 files hold 276 matrices.
@@ -905,7 +1029,7 @@ fn id_table(data: &[u8]) -> Result<Vec<(u32, usize, usize)>> {
 /// Pad bits of DEMO inputs: G=1, P=2, K=4, 6=0x10, 4=0x20, 2=0x40, 8=0x80
 /// (verified against Akira's list: 2P=0x42, 6P=0x12, 3=0x50, K+G=5).
 pub fn pad_notation(bits: u32) -> String {
-    let dir = (bits >> 4) & 0xf;
+    let dir = ((bits >> 4) & 0xf) | ((bits >> 8) & 3) | ((bits >> 9) & 4) | ((bits >> 7) & 8);
     let (f, b, d, u) = (dir & 1 != 0, dir & 2 != 0, dir & 4 != 0, dir & 8 != 0);
     let mut s = String::new();
     let num = match (u, d, f, b) {
@@ -932,14 +1056,10 @@ pub fn pad_notation(bits: u32) -> String {
         btn.push("G");
     }
     s.push_str(&btn.join("+"));
-    if bits & 0xffff_ff08 != 0 {
-        s.push_str(&format!("[{:#x}]", bits & 0xffff_ff08));
+    if bits & 0xffff_f008 != 0 {
+        s.push_str(&format!("[{:#x}]", bits & 0xffff_f008));
     }
-    if s.is_empty() {
-        "N".into()
-    } else {
-        s
-    }
+    if s.is_empty() { "N".into() } else { s }
 }
 
 /// `TRAINING/CMTR_<CHR>.DEMO`: id table, each entry a list of `{u32 pad, u32 frames}`
@@ -1065,9 +1185,12 @@ pub fn parse_reaction_tables(elf: &[u8], names: &GlobalMotionNames, version: cra
     let rd = |va: usize| rd_u32(elf, va.checked_sub(a.base).ok_or_else(|| anyhow::anyhow!("va {va:#x}"))?);
     let mut used = std::collections::BTreeMap::new();
     let mut name = |id: i64| {
-        if id >= 0 && id < 0x10000 {
-            if let Some(n) = names.get(id as u32) {
-                used.insert(id, n.to_string());
+        if id >= 0 {
+            // Upper bits belong to the reaction request (grounded fall,
+            // immediate down), not to the motion ID.
+            let motion = id as u32 & 0xffff;
+            if let Some(n) = names.get(motion) {
+                used.insert(i64::from(motion), n.to_string());
             }
         }
     };
@@ -1086,8 +1209,16 @@ pub fn parse_reaction_tables(elf: &[u8], names: &GlobalMotionNames, version: cra
         }
         tables.push(json!({"index": t, "va": format!("{p:#x}"), "groups": groups}));
     }
-    let mut set = |va: usize, n: usize| -> Result<Vec<i64>> {
-        let v: Vec<i64> = (0..n).map(|i| rd(va + 4 * i).map(|x| x as i32 as i64)).collect::<Result<_>>()?;
+    let mut set = |va: usize, n: usize, short: bool| -> Result<Vec<i64>> {
+        let v: Vec<i64> = (0..n)
+            .map(|i| {
+                if short {
+                    rd_u16(elf, va - a.base + 2 * i).map(i64::from)
+                } else {
+                    rd(va + 4 * i).map(|x| x as i32 as i64)
+                }
+            })
+            .collect::<Result<_>>()?;
         for &id in &v {
             name(id);
         }
@@ -1095,7 +1226,9 @@ pub fn parse_reaction_tables(elf: &[u8], names: &GlobalMotionNames, version: cra
     };
     let mut specials = Map::new();
     for &(k, va) in a.reaction_specials {
-        specials.insert(k.to_string(), json!(set(va, 4)?));
+        // vfx_normal_down_mot is four u16 IDs; the other special sets
+        // are four u32 requests. Reading it as words merged pairs of IDs.
+        specials.insert(k.to_string(), json!(set(va, 4, k == "td_normal")?));
     }
     let names_v: Map<String, Value> = used.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
     Ok(json!({"format": "vf4_reaction_tables",
@@ -1163,7 +1296,19 @@ pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate
     for (cid, cname) in a.char_ids.iter().enumerate() {
         let mut lp = rd_u32(elf, a.char_records + 0x30 + cid * a.char_record_size - VA)? as usize;
         let mut tables = Vec::new();
-        while lp >= VA && tables.len() < 8 {
+        // Evolution's *_mottbl arrays are not all zero-terminated. Sarah,
+        // Lau, Kage and Vanessa run straight into the next symbol. Counts
+        // match the executable's table boundaries and each CTRL section list.
+        let limit = if version == crate::version::Version::EvoUsa {
+            match cid {
+                1 | 2 | 7 | 12 => 2,
+                3 | 11 => 5,
+                _ => 1,
+            }
+        } else {
+            8
+        };
+        while lp >= VA && tables.len() < limit {
             let t = rd_u32(elf, lp - VA)? as usize;
             if t < VA {
                 break;
@@ -1178,10 +1323,72 @@ pub fn parse_basic_motions(elf: &[u8], names: &GlobalMotionNames, version: crate
             tables.push(ids);
             lp += 4;
         }
-        chars.push(json!({"char_id": cid, "character": cname, "tables": tables}));
+        let mut styles = Vec::new();
+        if version == crate::version::Version::EvoUsa {
+            let list = rd_u32(elf, a.char_records + 0x3c + cid * a.char_record_size - VA)? as usize;
+            if list < VA {
+                bail!("invalid stance descriptor list for character {cid}");
+            }
+            for index in 0..tables.len() {
+                let desc = rd_u32(elf, list - VA + index * 4)? as usize;
+                if desc < VA {
+                    bail!("invalid stance descriptor for character {cid}");
+                }
+                // rct_select_action_guard +5, rct_select_action_lever +7,
+                // rob_exec_command / rcc_attack_hit_sub +8.
+                styles.push(json!({
+                    "guard": rd_u8(elf, desc - VA + 5)? != 0,
+                    "movement": rd_u8(elf, desc - VA + 7)?,
+                    "reaction": rd_u8(elf, desc - VA + 8)?
+                }));
+            }
+        }
+        let mut character = json!({"char_id": cid, "character": cname, "tables": tables, "styles": styles});
+        if version == crate::version::Version::EvoUsa {
+            // mot_leaf_data_make / mot_recalc_rot_loop read these two
+            // independent offsets from the fighter record, not the skeleton.
+            let record = a.char_records + cid * a.char_record_size - VA;
+            let attack_height = f32::from_bits(rd_u32(elf, record + 0x20)?);
+            let hip_offset = f32::from_bits(rd_u32(elf, record + 0x24)?);
+            anyhow::ensure!(
+                attack_height.is_finite()
+                    && hip_offset.is_finite()
+                    && attack_height.abs() < 1.0
+                    && hip_offset.abs() < 1.0,
+                "invalid character height offsets {cid}"
+            );
+            character["attack_height"] = json!(attack_height);
+            character["hip_offset"] = json!(hip_offset);
+        }
+        chars.push(character);
     }
     let names_v: Map<String, Value> = used.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Ok(json!({"format": "vf4_basic_motions", "roles": ROLES.to_vec(), "characters": chars, "names": names_v}))
+    let mut out =
+        json!({"format": "vf4_basic_motions", "roles": ROLES.to_vec(), "characters": chars, "names": names_v});
+    if version == crate::version::Version::EvoUsa {
+        // mot_leaf_data_make: reaction selects five height-alignment weights
+        // (hips, right/left hand, right/left foot) before limb IK.
+        let rows = (0..8)
+            .map(|row| {
+                (0..5)
+                    .map(|column| {
+                        let value = f32::from_bits(rd_u32(elf, 0x563b50 - VA + (row * 5 + column) * 4)?);
+                        anyhow::ensure!(value.is_finite() && value.abs() <= 1.0, "invalid attack alignment weight");
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reactions = (0..49)
+            .map(|index| {
+                let row = rd_u8(elf, 0x563bf0 - VA + index)?;
+                anyhow::ensure!(row < 8, "invalid attack alignment row");
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out["attack_alignment"] = json!({"weights": rows, "reactions": reactions});
+    }
+    Ok(out)
 }
 
 /// Arcade CPU opponent data (the "ENEMY" task, docs/cpu_ai.md): difficulty level table, per-level
@@ -1541,6 +1748,14 @@ pub fn parse_free_training_evo(elf: &[u8]) -> Result<Value> {
         ("ring", 0x4c0950),
         ("character_select", 0x4c0980),
         ("main_menu", 0x4c09b0),
+        ("record", 0x4c0a00),
+        ("record_confirm", 0x4c0a30),
+        ("record_save", 0x4c0a60),
+        ("playback", 0x4c0ab0),
+        ("playback_settings", 0x4c0ae0),
+        ("playback_confirm", 0x4c0b10),
+        ("record_overwrite", 0x4c0b40),
+        ("record_load", 0x4c0b70),
     ] {
         let rows_at = word(a + 24)? as usize;
         let count = word(a + 28)? as usize;
@@ -1604,8 +1819,31 @@ pub fn parse_free_training_evo(elf: &[u8]) -> Result<Value> {
         );
         command_icons.insert((*key).into(), json!(r));
     }
+    let mut sounds = Map::new();
+    // LibWindow cursor movement and Free Training's confirm/back calls.
+    for (name, address) in [("move", 0x1c0cd8), ("confirm", 0x334264), ("back", 0x334414)] {
+        let instruction = word(address)?;
+        anyhow::ensure!(instruction >> 16 == 0x2404, "invalid training sound instruction");
+        let request = instruction & 0xffff;
+        anyhow::ensure!(request >> 8 == 8, "unexpected training sound bank");
+        sounds.insert(name.into(), json!({"bank": "SE_PS2_COMMON", "set": 1, "sequence": request & 0x7f}));
+    }
+    // US LibWindow's alphabetical comment keyboard. Its four sentinel keys
+    // are rendered as BS/CLR/SPC/END rather than inserted into the comment.
+    let mut keyboard = Vec::new();
+    for row in 0..6 {
+        let at = (word(0x3e60b0 + row * 4)? as usize)
+            .checked_sub(VA)
+            .ok_or_else(|| anyhow::anyhow!("invalid keyboard pointer"))?;
+        let bytes = elf.get(at..at + 39).ok_or_else(|| anyhow::anyhow!("truncated keyboard row"))?;
+        anyhow::ensure!(bytes[38] == 0, "invalid keyboard row terminator");
+        let (text, _, errors) = encoding_rs::EUC_JP.decode(&bytes[..38]);
+        anyhow::ensure!(!errors && text.chars().count() == 19, "invalid keyboard characters");
+        keyboard.push(text.into_owned());
+    }
     Ok(
-        json!({"windows": windows, "states_by_character": states, "edge_positions": edge_positions, "command_icons": command_icons}),
+        json!({"windows": windows, "states_by_character": states, "edge_positions": edge_positions, "command_icons": command_icons, "sounds": sounds,
+            "action_files": {"keyboard": keyboard, "comment_limit": 15}}),
     )
 }
 
@@ -1669,10 +1907,108 @@ mod tests {
     }
 
     #[test]
+    fn evolution_smoothing_preserves_record_boundaries() {
+        let mut bytes = vec![0u8; 16 * 0x5c8];
+        for i in 0..16 {
+            bytes[i * 0x5c8 + 52..i * 0x5c8 + 56].copy_from_slice(&(i as f32 + 0.5).to_le_bytes());
+            bytes[i * 0x5c8 + 1472..i * 0x5c8 + 1476].copy_from_slice(&0.2f32.to_le_bytes());
+        }
+        bytes[14 * 0x5c8..15 * 0x5c8].fill(0xcd);
+        let parsed = parse_smooth_evo(&bytes).unwrap();
+        assert_eq!(parsed["poses"].as_array().unwrap().len(), 16);
+        assert_eq!(parsed["nodes"][10], 25);
+        assert_eq!(parsed["poses"][2]["matrices"][0][13], 2.5);
+        assert_eq!(parsed["poses"][15]["matrices"][0][13], 15.5);
+        assert!(parsed["poses"][14].is_null());
+        assert!(parse_smooth_evo(&bytes[..bytes.len() - 8]).is_err());
+        bytes[1472..1476].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_smooth_evo(&bytes).is_err());
+    }
+
+    #[test]
     fn names_parse() {
         let mut d = 2u32.to_le_bytes().to_vec();
         d.extend_from_slice(b"AB\0CD_1\0");
         assert_eq!(parse_motion_names(&d).unwrap(), vec!["AB", "CD_1"]);
+        assert!(parse_motion_names(&d[..d.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn common_names_keep_the_uncounted_null_and_final_motion() {
+        let mut data = 2u32.to_le_bytes().to_vec();
+        data.extend_from_slice(b"NULL\0FIRST\0LAST\0");
+        let names = parse_motion_names(&data).unwrap();
+        assert_eq!(names, ["NULL", "FIRST", "LAST"]);
+        let mut global = GlobalMotionNames::new();
+        global.add(0, names);
+        assert_eq!(global.get(2), Some("LAST"));
+        assert!(parse_motion_names(&data[..data.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn evolution_resistance_retains_contact_data_and_full_state_flags() {
+        let mut words = vec![0u32; 19];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[4] = 28;
+        words[7] = 56;
+        words[8] = 40;
+        words[9] = 72;
+        words[10] = 26;
+        words[14] = 0x0100_0001;
+        words[15] = 0x0132_1e05;
+        words[16] = 12;
+        words[17] = 0.5f32.to_bits();
+        words[18] = 0x8000_0008;
+        let parsed = parse_mothead_evo(&le(&words), &["RESIST".into()], 1, &GlobalMotionNames::new()).unwrap();
+        let setup = &parsed["motions"][0]["setup"];
+        assert_eq!(setup[0]["kind"], "resist");
+        assert_eq!(setup[0]["mask"], "0x01000001");
+        assert_eq!(setup[0]["damage_floor"], 5);
+        assert_eq!(setup[0]["damage_limit"], 30);
+        assert_eq!(setup[0]["damage_percent"], 50);
+        assert_eq!(setup[0]["reject_knockdown"], 1);
+        assert_eq!(setup[0]["slow_frames"], 12);
+        assert_eq!(setup[0]["slow_rate"], 0.5);
+        assert_eq!(setup[1]["flags"], "0x80000008");
+        assert_eq!(setup[1]["u16_0"], 8);
+    }
+
+    #[test]
+    fn motion_link_keeps_signed_transition_frame() {
+        let mut words = vec![0u32; 16];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[4] = 28;
+        words[7] = 40;
+        words[8] = 10;
+        words[10] = 1;
+        words[11] = 0xabcd_ffff;
+        words[12] = 5950;
+        let parsed = parse_mothead_evo(&le(&words), &["JDK_DWN_ATK".into()], 5948, &GlobalMotionNames::new()).unwrap();
+        let link = &parsed["motions"][0]["setup"][0];
+        assert_eq!(link["result_mask"], 1);
+        assert_eq!(link["frame"], -1);
+        assert_eq!(link["u32_4"], 0xabcd_ffffu32);
+        assert_eq!(link["motion"]["id"], 5950);
+    }
+
+    #[test]
+    fn evolution_facing_control_preserves_frame_and_mode() {
+        for mode in 0..6u32 {
+            let mut words = vec![0u32; 12];
+            words[0] = 8;
+            words[1] = u32::MAX;
+            words[5] = 28;
+            words[7] = 44;
+            words[8] = 10;
+            words[11] = 17 | (mode << 16);
+            let parsed = parse_mothead_evo(&le(&words), &["FACING".into()], 1, &GlobalMotionNames::new()).unwrap();
+            let event = &parsed["motions"][0]["timeline"][0];
+            assert_eq!(event["kind"], "revise");
+            assert_eq!(event["frame"], 17);
+            assert_eq!(event["mode"], mode);
+        }
     }
 
     #[test]
@@ -1712,6 +2048,161 @@ mod tests {
     }
 
     #[test]
+    fn evolution_attack_sound_keeps_kind_id_and_result_mask() {
+        let mut words = vec![0u32; 13];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[4] = 28;
+        words[7] = 40;
+        words[8] = 35;
+        words[10] = 2;
+        words[11] = 814;
+        words[12] = 0x20;
+        let data = le(&words);
+        let parsed = parse_mothead_evo(&data, &["CONTACT".into()], 1, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["setup"][0];
+        assert_eq!(event["kind"], "attack_sound");
+        assert_eq!(event["sound_kind"], 2);
+        assert_eq!(event["sound_id"], 814);
+        assert_eq!(event["result_mask"], "0x00000020");
+        assert!(parse_mothead_evo(&data[..51], &["CONTACT".into()], 1, &GlobalMotionNames::new()).is_err());
+    }
+
+    #[test]
+    fn evolution_target_exports_full_wall_and_jump_parameters() {
+        let mut words = vec![0u32; 18];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[5] = 28;
+        words[7] = 40;
+        words[8] = 22;
+        words[10] = 1 | (20 << 16);
+        words[11] = 10;
+        for (i, value) in [-2.0f32, 3.0, 0.25, -0.5, 0.4, 18.0].into_iter().enumerate() {
+            words[12 + i] = value.to_bits();
+        }
+        let data = le(&words);
+        let parsed = parse_mothead_evo(&data, &["WALL_JUMP".into()], 1, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["timeline"][0];
+        assert_eq!(event["kind"], "target");
+        assert_eq!(event["frame"], 1);
+        assert_eq!(event["end_frame"], 20);
+        assert_eq!(event["flags"], 10);
+        assert_eq!(event["min_distance"], -2.0);
+        assert_eq!(event["max_distance"], 3.0);
+        assert_eq!(event["offset_x"], 0.25);
+        assert_eq!(event["offset_z"], -0.5);
+        assert_eq!(event["distance_offset"], 0.4);
+        assert_eq!(event["vertical_speed"], 18.0);
+        assert!(parse_mothead_evo(&data[..71], &["WALL_JUMP".into()], 1, &GlobalMotionNames::new()).is_err());
+    }
+
+    #[test]
+    fn evolution_timed_turn_retains_frame_and_signed_angle() {
+        let mut words = vec![0u32; 11];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[5] = 28;
+        words[7] = 40;
+        words[8] = 3;
+        words[10] = 40 | (0x8000 << 16);
+        let data = le(&words);
+        let parsed = parse_mothead_evo(&data, &["TURNING_KICK".into()], 1, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["timeline"][0];
+        assert_eq!(event["kind"], "turn");
+        assert_eq!(event["frame"], 40);
+        assert_eq!(event["value"], -32768);
+        assert!(parse_mothead_evo(&data[..43], &["TURNING_KICK".into()], 1, &GlobalMotionNames::new()).is_err());
+    }
+
+    #[test]
+    fn evolution_next_motion_preserves_request_and_counter() {
+        let mut words = vec![0u32; 13];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[4] = 28;
+        words[7] = 40;
+        words[10] = 0x4000_16d7;
+        words[11] = 0x16d8_ffff;
+        words[12] = 0xffff;
+        let data = le(&words);
+        let parsed = parse_mothead_evo(&data, &["CLINCH".into()], 1, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["setup"][0];
+        assert_eq!(event["next"], "0x400016d7");
+        assert_eq!(event["limit"], 65535);
+        assert_eq!(event["alternate"]["id"], 5848);
+        assert_eq!(event["increment"], -1);
+        assert!(parse_mothead_evo(&data[..49], &["CLINCH".into()], 1, &GlobalMotionNames::new()).is_err());
+        assert_eq!(pad_notation(0x800), "2");
+        assert_eq!(pad_notation(0x400), "8");
+    }
+
+    #[test]
+    fn evolution_drink_records_are_four_bytes() {
+        for (kind, name, payload) in [
+            (19, "drink", 3u32 << 16),
+            (20, "drink_loss", (1 << 16) | (2 << 24)),
+            (21, "opponent_drink_loss", (2 << 16) | (4 << 24)),
+        ] {
+            let mut words = vec![0u32; 13];
+            words[0] = 8;
+            words[1] = u32::MAX;
+            words[2] = 1;
+            words[5] = 28;
+            words[7] = 48;
+            words[8] = kind;
+            words[12] = 30 | payload;
+            let bytes = le(&words);
+            let names = GlobalMotionNames::new();
+            let parsed = parse_mothead_evo(&bytes, &["DRINK".into()], 4251, &names).unwrap();
+            let event = &parsed["motions"][0]["timeline"][0];
+            assert_eq!(event["kind"], name);
+            assert_eq!(event["frame"], 30);
+            assert_eq!(
+                event["amount"],
+                if kind == 19 {
+                    3
+                } else if kind == 20 {
+                    2
+                } else {
+                    4
+                }
+            );
+            assert_eq!(event["raw"].as_str().unwrap().len(), 8);
+            if kind != 19 {
+                assert_eq!(event["condition"], kind - 19);
+            }
+            assert!(parse_mothead_evo(&bytes[..51], &["DRINK".into()], 4251, &names).is_err());
+        }
+    }
+
+    #[test]
+    fn evolution_timed_throw_record_has_its_own_bounds() {
+        let mut w = vec![0u32; 16];
+        w[0] = 8;
+        w[1] = u32::MAX;
+        w[2] = 1;
+        w[5] = 28;
+        w[7] = 48;
+        w[8] = 23;
+        w[12] = 21 | (2 << 16);
+        w[13] = 5975;
+        w[14] = 1;
+        w[15] = 1.3f32.to_bits();
+        let g = GlobalMotionNames::new();
+        let data = le(&w);
+        let parsed = parse_mothead_evo(&data, &["TACKLE".into()], 5967, &g).unwrap();
+        let event = &parsed["motions"][0]["timeline"][0];
+        assert_eq!(event["kind"], "throw_check");
+        assert_eq!(event["frame"], 21);
+        assert_eq!(event["alignment"], 2);
+        assert_eq!(event["motion"]["id"], 5975);
+        assert_eq!(event["eligibility"], "0x00000001");
+        assert_eq!(event["raw"].as_str().unwrap().len(), 32);
+        assert!(parse_mothead_evo(&data[..60], &["TACKLE".into()], 5967, &g).is_err());
+    }
+
+    #[test]
     fn ctrl_minimal() {
         // sections [0x10, 0x48], 7 entries, header word, code: case(0x15) + motion(2) + goto(0x13)
         let mut w = vec![0x10, 0x4c, 0, 0];
@@ -1726,6 +2217,38 @@ mod tests {
         assert!(s["entries"][1].is_null());
         assert_eq!(s["code"][1]["args"][0]["name"], "AB_031");
         assert_eq!(v["unaligned_targets"], 0);
+    }
+
+    #[test]
+    fn evolution_throw_change_keeps_its_continuation_and_clear_is_one_word() {
+        let mut w = vec![0x10, 0x4c, 0, 0];
+        w.extend_from_slice(&[0x30, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0]);
+        w.extend_from_slice(&[73, 0x050006bd, 0x40, 74, 75 | (99 << 16), 0, 0]);
+        let v = parse_ctrl_evo(&le(&w), &GlobalMotionNames::new()).unwrap();
+        let code = v["sections"][0]["code"].as_array().unwrap();
+        assert_eq!(code.iter().map(|i| i["off"].as_u64().unwrap()).collect::<Vec<_>>(), [0x30, 0x3c, 0x40, 0x44, 0x48]);
+        assert_eq!(code[0]["name"], "change_throw");
+        assert_eq!(code[0]["args"], json!([0x050006bd, {"target":0x40}]));
+        assert_eq!(code[1]["name"], "clear_command");
+        assert_eq!(code[2]["name"], "evo_cmd_id");
+        assert_eq!(v["unaligned_targets"], 0);
+        // The original VF4 instruction layout remains available.
+        assert_eq!(parse_ctrl(&le(&w), &GlobalMotionNames::new()).unwrap()["sections"][0]["code"][1]["off"], 0x38);
+    }
+
+    #[test]
+    fn evolution_move_numbers_keep_the_second_operand() {
+        // The operands deliberately look like valid opcodes. They are move
+        // numbers, not instructions or relocated pointers (SLUS_206.16).
+        let mut w = vec![0x10, 0x50, 0, 0];
+        w.extend_from_slice(&[0x30, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0]);
+        w.extend_from_slice(&[75 | (32 << 16), 76 | (33 << 16), 2, 77 | (34 << 16), 19, 2, 0x395, 0]);
+        let v = parse_ctrl(&le(&w), &GlobalMotionNames::new()).unwrap();
+        let code = v["sections"][0]["code"].as_array().unwrap();
+        assert_eq!(code.iter().map(|i| i["off"].as_u64().unwrap()).collect::<Vec<_>>(), [0x30, 0x34, 0x3c, 0x44, 0x4c]);
+        assert_eq!(code[1]["args"], json!([2]));
+        assert_eq!(code[2]["args"], json!([19]));
+        assert_eq!(code[2]["name"], "evo_cmd_id_sel");
     }
 
     #[test]

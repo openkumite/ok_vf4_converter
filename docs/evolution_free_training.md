@@ -70,3 +70,53 @@ set. Compare counter timing from lock onset, not that anticipatory animation:
 The engine now recognizes buffered inputs on the frame control releases a
 zero lock, removing its former extra idle frame. Menu confirmation returns
 to CPU settings at the Counterattacks row; Back cancels a highlighted choice.
+
+Training input displays (2026-12-07): `command_training.json.input_display`
+exports the shared controller sprites (0x4ba240, `_TRA_COM_LEVER`), command
+sprites (0x543ac0, `_TRA_COM_PKG`), button layouts (0x4c1060), stick offsets
+and centres (0x4c1008/0x4c0fc0), directional effects and their alpha curve
+(0x4c0f80/0x4c0fb0). Consumers implement animation and input sampling in native
+code; these are only artwork/layout tables.
+
+`frtrTrainingCommandInfo` (0x32e710) records newly pressed P/K/G bits and
+non-neutral direction changes. A held direction is omitted from a new button
+row. Releases do not append a row. Each row stores ticks since the preceding
+event, including neutral time; the current age saturates at 999. Command mode
+shows seven rows ending at Y=285; Free Training shows eleven ending at Y=360.
+`frtrInputKeyDisp` (0x32e290) uses 49 samples, advances while input is held and
+for one neutral sample, then preserves the strip while idle. The next slot is
+still overwritten with neutral. The newest sample is at the left. Repeated
+buttons/directions use bars instead of another icon.
+
+`trnConpaneDisp` (0x3359e0) positions the controller at Y=220 (Command) or
+308 (Free). Button press rings run for 16 ticks; held-button/direction cues
+repeat every 16 ticks, independently of the press edge. The stick background
+pulses between 0.3 and 1.0 by 0.01 per active display tick after its initial
+fade-in. The original input displays do not advance during paused menu pages.
+
+## Opponent recording/playback research (2026-12-07)
+
+`frtrKeyRecordInit` (0x3220e0), `frtrKeyRecord` (0x321cf0),
+`frtrCpuPlayInit` (0x3217f0), and `frtrCpuPlay` (0x3214b0) operate
+five action slots at 0x8f90d0, stride 0x88c. The original two-tick
+lead precedes a 1200 countdown, stopped on the negative tick. Input
+runs begin at +0x88, each pad/count pair eight bytes, with a 0xffff
+sentinel. The next run index reaching 127 stops recording. The human
+controls the opponent; horizontal directions are stored relative to
+the opponent's screen side. Placement includes both positions/headings,
+lead legs, special styles and camera vectors, rather than fighter state.
+Playback resets that placement initially, but continuous repeats do not
+teleport the fighters back. Opponent interruption can end a replay.
+
+`frtrResetComboRatio` (0x32d5e0) initially assigns 100% to the first
+valid character-matched slot. `frtrSelectComboRatio` (0x32d690) changes
+percentages by one and caps their total at 100. At Begin playback,
+`frtrCheckComboRatio` (0x32d4d0) adds a missing remainder to the first
+smallest nonzero probability. Live Sarah reference: 100/0/0/0/0, Left
+produces 99/0/0/0/0, beginning playback restores 100/0/0/0/0.
+
+The converter now exports record, record_confirm, record_save, playback,
+playback_settings, playback_confirm, record_overwrite and record_load
+window definitions (0x4c0a00 through 0x4c0b70). These are presentation
+data only; runtime/save-file behavior still needs separate verification.
+Reference captures: engine target/vf4-run/free-record-original/.

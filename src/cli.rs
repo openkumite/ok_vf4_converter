@@ -209,7 +209,7 @@ fn convert(disc_path: &Path, opts: &Opts) -> Result<()> {
                                 its.push(json!({"type":"image","cat":category(&f.path),"group":stem,"name":format!("{}#{k}", stem.rsplit('/').next().unwrap_or(&stem)),
                                     "src":f.path,"file":rel_web(&p,out),"w":e.image.w,"h":e.image.h,"palettes":e.palettes,"variants":variants}));
                             }
-                            refs.push(Some(gltf::TexRef { alpha: e.image.alpha_kind(), png, color: [1.0; 4], size: (e.image.w, e.image.h), ambient: 1.0 }));
+                            refs.push(Some(gltf::TexRef { alpha: e.image.alpha_kind(), png, color: [1.0; 4], size: (e.image.w, e.image.h), ambient: 1.0, specular: [0.0; 3], spec_power: 2.0, mapping_flags: 0 }));
                         }
                         None => refs.push(None),
                     }

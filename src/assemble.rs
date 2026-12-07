@@ -1,9 +1,9 @@
 //! vf4conv's assembly of fighters and arenas, and its gameplay tables, as its command line had them (moved here
 //! from cli.rs, as written, so `pack` writes the same): texture lookups, hands, hanging cloth and ribbons.
 use crate::disc::{Game, GameFile};
+use crate::util::*;
 use crate::{charlogic, fightdata, fighters, gltf, misc_data, model, texid, texture};
 use anyhow::Context;
-use crate::util::*;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -11,23 +11,26 @@ use std::sync::Arc;
 
 /// Accessory/face models reference shared slots (eye highlights, reflections) in the
 /// character's main PS2CH_<code>.TEX bank. Pick the bank whose costume code matches.
-pub fn shared_bank(banks: &HashMap<String, Arc<Vec<Option<gltf::TexRef>>>>, stem: &str) -> Option<Arc<Vec<Option<gltf::TexRef>>>> {
+pub fn shared_bank(
+    banks: &HashMap<String, Arc<Vec<Option<gltf::TexRef>>>>,
+    stem: &str,
+) -> Option<Arc<Vec<Option<gltf::TexRef>>>> {
     let (dir, file) = stem.rsplit_once('/')?;
     if !dir.contains("/CH_") || file.starts_with("PS2CH_") {
         return None;
     }
-    let mut cands: Vec<(&String, &Arc<Vec<Option<gltf::TexRef>>>)> = banks
-        .iter()
-        .filter(|(k, _)| k.starts_with(&format!("{dir}/PS2CH_")))
-        .collect();
+    let mut cands: Vec<(&String, &Arc<Vec<Option<gltf::TexRef>>>)> =
+        banks.iter().filter(|(k, _)| k.starts_with(&format!("{dir}/PS2CH_"))).collect();
     cands.sort_by_key(|(k, _)| k.as_str());
     let code_match = cands.iter().find(|(k, _)| {
         let code = k.rsplit('_').next().unwrap_or("");
         code.len() == 3 && file.split('_').any(|part| part == code)
     });
-    code_match.or_else(|| cands.iter().find(|(k, _)| !k.ends_with(char::is_numeric))).or(cands.first()).map(|(_, b)| Arc::clone(b))
+    code_match
+        .or_else(|| cands.iter().find(|(k, _)| !k.ends_with(char::is_numeric)))
+        .or(cands.first())
+        .map(|(_, b)| Arc::clone(b))
 }
-
 
 /// One gameplay file: its name in the output's `gameplay/`, its JSON and the gallery's labels.
 pub struct Gameplay {
@@ -46,7 +49,14 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
     let read = |n: &str| -> Option<Vec<u8>> { by_name.get(&n.to_ascii_uppercase()).and_then(|f| game.read(f).ok()) };
     let src = |n: &str| by_name.get(&n.to_ascii_uppercase()).map(|f| f.path.clone()).unwrap_or_default();
     let mut items = vec![];
-    let push = |items: &mut Vec<Gameplay>, file: &str, v: &Value, name: String, cat: &str, desc: String, src: String| -> Result<()> {
+    let push = |items: &mut Vec<Gameplay>,
+                file: &str,
+                v: &Value,
+                name: String,
+                cat: &str,
+                desc: String,
+                src: String|
+     -> Result<()> {
         items.push(Gameplay { file: file.into(), value: v.clone(), name, cat: cat.into(), desc, src });
         Ok(())
     };
@@ -62,56 +72,179 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
     // training command lists from the executable
     let elf = game.files.iter().find(|f| f.path.starts_with("SLUS_")).and_then(|f| game.read(f).ok());
     if game.version == crate::version::Version::EvoUsa {
+        let secondary = fightdata::parse_secondary_with_items_evo(elf.as_deref().context("Evolution's executable is missing")?, read)?;
+        push(&mut items, "secondary.json", &secondary, "Secondary motion".into(), "rig", "Authored cloth and hair chains, lengths and tuning".into(), "SLUS_206.16".into())?;
+        let lights = fightdata::parse_dynamic_lights_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(
+            &mut items,
+            "dynamic_lights.json",
+            &lights,
+            "Dynamic fighter lights".into(),
+            "lights",
+            "New York's per-fighter search-light sources and camera-dependent colour parameters".into(),
+            "SLUS_206.16".into(),
+        )?;
         let fences = fightdata::parse_fences_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
-        push(&mut items, "fences.json", &fences, "Breakable fences".into(), "stages",
-            "original panel and post placements and broken remnants".into(), "SLUS_206.16".into())?;
-        let facial = fightdata::parse_facial_animation_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
-        push(&mut items, "facial_animation.json", &facial, "Facial animation rig".into(), "faces",
-            "33-node face rig and per-costume deformation corrections".into(), "SLUS_206.16".into())?;
+        push(
+            &mut items,
+            "fences.json",
+            &fences,
+            "Breakable fences".into(),
+            "stages",
+            "original panel and post placements and broken remnants".into(),
+            "SLUS_206.16".into(),
+        )?;
+        let facial =
+            fightdata::parse_facial_animation_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(
+            &mut items,
+            "facial_animation.json",
+            &facial,
+            "Facial animation rig".into(),
+            "faces",
+            "33-node face rig and per-costume deformation corrections".into(),
+            "SLUS_206.16".into(),
+        )?;
         let cameras = fightdata::parse_cameras_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
-        push(&mut items, "cameras.json", &cameras, "Entrance, throw and winner cameras".into(), "cameras",
-            "authored eye, target, roll and FOV Hermite curves and per-character victory motion mappings".into(), "SLUS_206.16".into())?;
+        push(
+            &mut items,
+            "cameras.json",
+            &cameras,
+            "Entrance, throw and winner cameras".into(),
+            "cameras",
+            "authored eye, target, roll and FOV Hermite curves and per-character victory motion mappings".into(),
+            "SLUS_206.16".into(),
+        )?;
+        let command =
+            fightdata::parse_command_training_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(
+            &mut items,
+            "command_training.json",
+            &command,
+            "Command Training setup".into(),
+            "training",
+            "exercise placement and facing presets".into(),
+            "SLUS_206.16".into(),
+        )?;
+        let throws = fightdata::parse_throws_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
+        push(
+            &mut items,
+            "throws.json",
+            &throws,
+            "Throw selection".into(),
+            "combat",
+            "situation-dependent motion links, basic throws and character reach".into(),
+            "SLUS_206.16".into(),
+        )?;
         let input = fightdata::parse_input_evo(elf.as_deref().context("Evolution's executable is missing")?)?;
-        push(&mut items, "input.json", &input, "Motion branch input".into(), "input",
-            "direction/button conditions and release counters for motion-specific branches".into(), "SLUS_206.16".into())?;
+        push(
+            &mut items,
+            "input.json",
+            &input,
+            "Motion branch input".into(),
+            "input",
+            "direction/button conditions and release counters for motion-specific branches".into(),
+            "SLUS_206.16".into(),
+        )?;
     }
     // (Evolution: these tables are not located in SLUS_206.16 yet)
     let all = game.version.addrs().all_tables;
     if !all {
-        eprintln!("  note: {}: VF4's CPU tables do not apply (Evolution: its own CPU tables by symbol, command lists from OTHER/CMTR_*.BIN)", game.version.boot());
+        eprintln!(
+            "  note: {}: VF4's CPU tables do not apply (Evolution: its own CPU tables by symbol, command lists from OTHER/CMTR_*.BIN)",
+            game.version.boot()
+        );
     }
     let elf_all = elf.as_deref().filter(|_| all);
     let lists = elf_all.and_then(|e| charlogic::parse_training_command_lists(e).ok());
-    if let Some(r) = elf.as_deref().and_then(|e| charlogic::parse_reaction_tables(e, &g, game.version).map_err(|e| eprintln!("  warn: reactions: {e:#}")).ok()) {
-        push(&mut items, "reactions.json", &r, "Hit reaction tables".into(), "reactions",
-            "victim motion per attack reaction class, hit type and side, from the executable".into(), "SLUS_203.23".into())?;
+    if let Some(r) = elf.as_deref().and_then(|e| {
+        charlogic::parse_reaction_tables(e, &g, game.version).map_err(|e| eprintln!("  warn: reactions: {e:#}")).ok()
+    }) {
+        push(
+            &mut items,
+            "reactions.json",
+            &r,
+            "Hit reaction tables".into(),
+            "reactions",
+            "victim motion per attack reaction class, hit type and side, from the executable".into(),
+            "SLUS_203.23".into(),
+        )?;
     }
-    if let Some(r) = elf.as_deref().and_then(|e| charlogic::parse_basic_motions(e, &g, game.version).map_err(|e| eprintln!("  warn: basic motions: {e:#}")).ok()) {
-        push(&mut items, "basic_motions.json", &r, "Basic motion tables".into(), "basic",
-            "per-character stance, guard, walk, dash and evade motions that resolve class-coded requests".into(), "SLUS_203.23".into())?;
+    if let Some(r) = elf.as_deref().and_then(|e| {
+        charlogic::parse_basic_motions(e, &g, game.version).map_err(|e| eprintln!("  warn: basic motions: {e:#}")).ok()
+    }) {
+        push(
+            &mut items,
+            "basic_motions.json",
+            &r,
+            "Basic motion tables".into(),
+            "basic",
+            "per-character stance, guard, walk, dash and evade motions that resolve class-coded requests".into(),
+            "SLUS_203.23".into(),
+        )?;
     }
-    if let Some(r) = elf_all.and_then(|e| charlogic::parse_cpu_ai(e).map_err(|e| eprintln!("  warn: cpu ai: {e:#}")).ok()) {
-        push(&mut items, "cpu_ai.json", &r, "Arcade CPU opponent".into(), "cpu",
-            "difficulty tables, probabilities and per-character action sequences of the arcade CPU".into(), "SLUS_203.23".into())?;
-    } else if let Some(r) = elf.as_deref().filter(|_| game.version == crate::version::Version::EvoUsa)
-        .and_then(|e| charlogic::parse_cpu_ai_evo(e).map_err(|e| eprintln!("  warn: cpu ai: {e:#}")).ok()) {
-        push(&mut items, "cpu_ai.json", &r, "CPU opponent (Evolution)".into(), "cpu",
-            "the rewritten CPU's command sequences and per-character tables, by their symbol names".into(), "SLUS_206.16".into())?;
+    if let Some(r) =
+        elf_all.and_then(|e| charlogic::parse_cpu_ai(e).map_err(|e| eprintln!("  warn: cpu ai: {e:#}")).ok())
+    {
+        push(
+            &mut items,
+            "cpu_ai.json",
+            &r,
+            "Arcade CPU opponent".into(),
+            "cpu",
+            "difficulty tables, probabilities and per-character action sequences of the arcade CPU".into(),
+            "SLUS_203.23".into(),
+        )?;
+    } else if let Some(r) = elf
+        .as_deref()
+        .filter(|_| game.version == crate::version::Version::EvoUsa)
+        .and_then(|e| charlogic::parse_cpu_ai_evo(e).map_err(|e| eprintln!("  warn: cpu ai: {e:#}")).ok())
+    {
+        push(
+            &mut items,
+            "cpu_ai.json",
+            &r,
+            "CPU opponent (Evolution)".into(),
+            "cpu",
+            "the rewritten CPU's command sequences and per-character tables, by their symbol names".into(),
+            "SLUS_206.16".into(),
+        )?;
     }
-    if let Some(r) = elf.as_deref().filter(|_| game.version == crate::version::Version::EvoUsa)
-        .and_then(|e| charlogic::parse_modes_evo(e).map_err(|e| eprintln!("  warn: modes: {e:#}")).ok()) {
-        push(&mut items, "modes.json", &r, "Modes and items (Evolution)".into(), "modes",
-            "costume items, Quest, Training and main menu tables, by their symbol names (docs/modes_evo.md)".into(), "SLUS_206.16".into())?;
+    if let Some(r) = elf
+        .as_deref()
+        .filter(|_| game.version == crate::version::Version::EvoUsa)
+        .and_then(|e| charlogic::parse_modes_evo(e).map_err(|e| eprintln!("  warn: modes: {e:#}")).ok())
+    {
+        push(
+            &mut items,
+            "modes.json",
+            &r,
+            "Modes and items (Evolution)".into(),
+            "modes",
+            "costume items, Quest, Training and main menu tables, by their symbol names (docs/modes_evo.md)".into(),
+            "SLUS_206.16".into(),
+        )?;
     }
     if let Some(l) = &lists {
-        push(&mut items, "command_lists.json", l, "Command lists (training mode)".into(), "commands",
-            "move names and button commands per character, from the executable".into(), "SLUS_203.23".into())?;
+        push(
+            &mut items,
+            "command_lists.json",
+            l,
+            "Command lists (training mode)".into(),
+            "commands",
+            "move names and button commands per character, from the executable".into(),
+            "SLUS_203.23".into(),
+        )?;
     }
     let mut motheads: Vec<(String, Value)> = vec![];
     for (b, n) in &banks {
         let mf = format!("MOTHEAD_{}.BIN", b.key);
         let Some(d) = read(&mf) else { continue };
-        let parse = if game.version == crate::version::Version::EvoUsa { charlogic::parse_mothead_evo } else { charlogic::parse_mothead };
+        let parse = if game.version == crate::version::Version::EvoUsa {
+            charlogic::parse_mothead_evo
+        } else {
+            charlogic::parse_mothead
+        };
         let mut v = match parse(&d, &n[(b.first - b.id_base()) as usize..], b.first, &g) {
             Ok(m) => json!({"bank": b.key, "mothead": m}),
             Err(e) => {
@@ -120,17 +253,31 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
             }
         };
         if let Some(sm) = b.smooth.and_then(|s| read(&format!("SMOOTH_{s}.BIN"))) {
-            if let Ok(x) = charlogic::parse_smooth(&sm) {
+            let parse = if game.version == crate::version::Version::EvoUsa {
+                charlogic::parse_smooth_evo
+            } else {
+                charlogic::parse_smooth
+            };
+            if let Ok(x) = parse(&sm) {
                 v["smooth"] = x;
             }
         }
-        push(&mut items, &format!("moves_{}.json", b.key.to_lowercase()), &v, format!("Moves: {}", b.key), "moves",
-            format!("{} motions: frame data, damage, hit level, events", n.len()), src(&mf))?;
+        push(
+            &mut items,
+            &format!("moves_{}.json", b.key.to_lowercase()),
+            &v,
+            format!("Moves: {}", b.key),
+            "moves",
+            format!("{} motions: frame data, damage, hit level, events", n.len()),
+            src(&mf),
+        )?;
         motheads.push((b.key.to_lowercase(), v["mothead"].clone()));
     }
     // collision and physics tables (docs/collision.md, docs/physics.md)
     if let Some(e) = elf.as_deref() {
-        let stage_cols: Vec<(String, Vec<u8>)> = game.files.iter()
+        let stage_cols: Vec<(String, Vec<u8>)> = game
+            .files
+            .iter()
             .filter_map(|f| {
                 let n = f.path.rsplit('/').next().unwrap_or(&f.path).to_ascii_uppercase();
                 // (Evolution: its own stages' collision, EVOST_*; VF4's stages it keeps as the VS select's old
@@ -145,11 +292,21 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
                 (n.starts_with("ST_") && n.ends_with("_COL.BIN")).then(|| game.read(f).ok().map(|d| (n, d))).flatten()
             })
             .collect();
-        let common = motheads.iter().find(|(k, _)| *k == charlogic::motion_banks(game.version)[0].key.to_lowercase()).map(|(_, v)| v);
+        let common = motheads
+            .iter()
+            .find(|(k, _)| *k == charlogic::motion_banks(game.version)[0].key.to_lowercase())
+            .map(|(_, v)| v);
         match fightdata::parse_collision(e, &stage_cols, common, game.version) {
             Ok(r) => {
-                push(&mut items, "collision.json", &r, "Collision".into(), "collision",
-                    "body spheres, limb masks, wall and ring-out motions, stage collision meshes".into(), "SLUS_203.23 + ST_*_COL.BIN".into())?;
+                push(
+                    &mut items,
+                    "collision.json",
+                    &r,
+                    "Collision".into(),
+                    "collision",
+                    "body spheres, limb masks, wall and ring-out motions, stage collision meshes".into(),
+                    "SLUS_203.23 + ST_*_COL.BIN".into(),
+                )?;
                 if game.version == crate::version::Version::EvoUsa {
                     match fightdata::parse_stages_evo(e, &r) {
                         Ok(s) => push(&mut items, "stages.json", &s, "Stages".into(), "stages",
@@ -157,8 +314,15 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
                         Err(e) => eprintln!("  warn: stages: {e:#}"),
                     }
                     match fightdata::parse_arcade_evo(e, game.version.addrs().char_ids) {
-                        Ok(a) => push(&mut items, "arcade.json", &a, "Arcade".into(), "arcade",
-                            "the four courses' opponents and stages, the CPU's rank by difficulty and stage".into(), "SLUS_206.16".into())?,
+                        Ok(a) => push(
+                            &mut items,
+                            "arcade.json",
+                            &a,
+                            "Arcade".into(),
+                            "arcade",
+                            "the four courses' opponents and stages, the CPU's rank by difficulty and stage".into(),
+                            "SLUS_206.16".into(),
+                        )?,
                         Err(e) => eprintln!("  warn: arcade: {e:#}"),
                     }
                     match fightdata::parse_hud_evo(e) {
@@ -181,15 +345,29 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
             Err(e) => eprintln!("  warn: collision: {e:#}"),
         }
         match fightdata::parse_physics(e, &motheads, game.version) {
-            Ok(r) => push(&mut items, "physics.json", &r, "Physics".into(), "physics",
-                "gravity, knockback classes, turn rates, character jump and weight records".into(), "SLUS_203.23".into())?,
+            Ok(r) => push(
+                &mut items,
+                "physics.json",
+                &r,
+                "Physics".into(),
+                "physics",
+                "gravity, knockback classes, turn rates, character jump and weight records".into(),
+                "SLUS_203.23".into(),
+            )?,
             Err(e) => eprintln!("  warn: physics: {e:#}"),
         }
     }
     // the lights the game reads at run time (`stage_light.def`, set_stage_light 0x28ea90; PCSX2: TRA1's in RAM 0x78c2c0)
     if let Some(d) = read("STAGE_LIGHT.DEF") {
-        push(&mut items, "stage_light.json", &misc_data::convert_def(&d, "STAGE_LIGHT").1, "Stage lights".into(), "lights",
-            "per stage: the stage's and the fighters' ambient and infinite lights, fog; per fighter adjustments".into(), src("STAGE_LIGHT.DEF"))?;
+        push(
+            &mut items,
+            "stage_light.json",
+            &misc_data::convert_def(&d, "STAGE_LIGHT").1,
+            "Stage lights".into(),
+            "lights",
+            "per stage: the stage's and the fighters' ambient and infinite lights, fog; per fighter adjustments".into(),
+            src("STAGE_LIGHT.DEF"),
+        )?;
     }
     // AI scripts and command-check tables
     for f in &game.files {
@@ -211,6 +389,7 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
         };
         let Ok(d) = game.read(f) else { continue };
         let r = match kind {
+            "ai" if game.version == crate::version::Version::EvoUsa => charlogic::parse_ctrl_evo(&d, &g),
             "ai" => charlogic::parse_ctrl(&d, &g),
             "checkcommand" => charlogic::parse_checkcommand(&d),
             "cmtr" => crate::cmtr::parse(&d),
@@ -229,14 +408,21 @@ pub fn gameplay(game: &Game) -> Result<Vec<Gameplay>> {
                     "cmtr" => "command training list: moves, demo inputs, motions",
                     _ => "training-mode demo inputs per move",
                 };
-                push(&mut items, &format!("{}.json", up.to_lowercase()), &v, name.clone(), kind, desc.into(), f.path.clone())?;
+                push(
+                    &mut items,
+                    &format!("{}.json", up.to_lowercase()),
+                    &v,
+                    name.clone(),
+                    kind,
+                    desc.into(),
+                    f.path.clone(),
+                )?;
             }
             Err(e) => eprintln!("  warn: {}: {e:#}", f.path),
         }
     }
     Ok(items)
 }
-
 
 /// Resolve a model's texture/material IDs to embedded textures or flat colours.
 /// The 0x0b argument indexes the model's material table, whose records point into the bank
@@ -249,44 +435,66 @@ pub fn model_textures(
     banks: &HashMap<String, Arc<Vec<Option<gltf::TexRef>>>>,
 ) -> (HashMap<u32, gltf::TexRef>, Vec<u32>, bool, Option<String>) {
     let f_path = path;
-            // The 0x0b argument indexes the model's material table, whose records point into the
-            // bank paired with this model file (.tex_gz for .lnk_gz when present, else .tex).
-            let mut texs: HashMap<u32, gltf::TexRef> = HashMap::new();
-            let mut missing = vec![];
-            let mats = texid::parse_materials(&d).ok().filter(|m| !m.is_empty());
-            let bank_key = texid::bank_path_for(f_path, banks.keys());
-            let bank = bank_key.as_ref().and_then(|k| banks.get(k));
-            let stem = stem_path(f_path.trim_end_matches("_GZ"));
-            let shared = if mats.is_none() { shared_bank(banks, &stem) } else { None };
-            for t in m.textures_used() {
-                let tr = match &mats {
-                    Some(mats) => match mats.get(t as usize) {
-                        Some(mt) if mt.tex < 0 => {
-                            let c = mt.diffuse_rgba8();
-                            Some(gltf::TexRef { png: vec![], alpha: 0, size: (0, 0), color: [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0], ambient: mt.ambient_ratio() })
-                        }
-                        // the material's diffuse (0xff = white) lights the texture: Lion's dark vest, blue wristbands
-                        Some(mt) => bank.and_then(|b| b.get(mt.tex as usize)).and_then(|x| x.as_ref()).map(|r| {
-                            let c = mt.diffuse.map(|c| c as f32 / 255.0);
-                            gltf::TexRef { png: r.png.clone(), alpha: r.alpha, color: [c[0], c[1], c[2], 1.0], size: r.size, ambient: mt.ambient_ratio() }
-                        }),
-                        None => None,
-                    },
-                    None => bank.and_then(|b| b.get(t as usize)).and_then(|x| x.as_ref())
-                        .or_else(|| shared.as_ref().and_then(|b| b.get(t as usize)).and_then(|x| x.as_ref()))
-                        .map(|r| gltf::TexRef { png: r.png.clone(), alpha: r.alpha, color: [1.0; 4], size: r.size, ambient: 1.0 }),
-                };
-                match tr {
-                    Some(tr) => {
-                        texs.insert(t, tr);
-                    }
-                    None => missing.push(t),
+    // The 0x0b argument indexes the model's material table, whose records point into the
+    // bank paired with this model file (.tex_gz for .lnk_gz when present, else .tex).
+    let mut texs: HashMap<u32, gltf::TexRef> = HashMap::new();
+    let mut missing = vec![];
+    let mats = texid::parse_materials(&d).ok().filter(|m| !m.is_empty());
+    let bank_key = texid::bank_path_for(f_path, banks.keys());
+    let bank = bank_key.as_ref().and_then(|k| banks.get(k));
+    let stem = stem_path(f_path.trim_end_matches("_GZ"));
+    let shared = if mats.is_none() { shared_bank(banks, &stem) } else { None };
+    for t in m.textures_used() {
+        let tr = match &mats {
+            Some(mats) => match mats.get(t as usize) {
+                Some(mt) if mt.tex < 0 => {
+                    let c = mt.diffuse_rgba8();
+                    Some(gltf::TexRef {
+                        png: vec![],
+                        alpha: 0,
+                        size: (0, 0),
+                        color: [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0],
+                        ambient: mt.ambient_ratio(),
+                        specular: std::array::from_fn(|i| mt.specular[i] as f32 / 255.0), spec_power: mt.spec_power, mapping_flags: mt.mapping_flags,
+                    })
                 }
+                // the material's diffuse (0xff = white) lights the texture: Lion's dark vest, blue wristbands
+                Some(mt) => bank.and_then(|b| b.get(mt.tex as usize)).and_then(|x| x.as_ref()).map(|r| {
+                    let c = mt.diffuse.map(|c| c as f32 / 255.0);
+                    gltf::TexRef {
+                        png: r.png.clone(),
+                        alpha: r.alpha,
+                        color: [c[0], c[1], c[2], 1.0],
+                        size: r.size,
+                        ambient: mt.ambient_ratio(),
+                        specular: std::array::from_fn(|i| mt.specular[i] as f32 / 255.0), spec_power: mt.spec_power, mapping_flags: mt.mapping_flags,
+                    }
+                }),
+                None => None,
+            },
+            None => bank
+                .and_then(|b| b.get(t as usize))
+                .and_then(|x| x.as_ref())
+                .or_else(|| shared.as_ref().and_then(|b| b.get(t as usize)).and_then(|x| x.as_ref()))
+                .map(|r| gltf::TexRef {
+                    png: r.png.clone(),
+                    alpha: r.alpha,
+                    color: [1.0; 4],
+                    size: r.size,
+                    ambient: 1.0,
+                    specular: [0.0; 3], spec_power: 2.0, mapping_flags: 0,
+                }),
+        };
+        match tr {
+            Some(tr) => {
+                texs.insert(t, tr);
             }
+            None => missing.push(t),
+        }
+    }
     let mats_ok = mats.is_some();
     (texs, missing, mats_ok, bank_key)
 }
-
 
 /// Read and parse a model by game path, preferring the `.lnk_gz` revision the game loads.
 pub fn load_model(game: &Game, stem: &str) -> Option<(String, Vec<u8>, model::Model)> {
@@ -301,7 +509,6 @@ pub fn load_model(game: &Game, stem: &str) -> Option<(String, Vec<u8>, model::Mo
     }
     None
 }
-
 
 /// True when some triangle of `m` covers `p` (in x/z) within `tol` of its height.
 pub fn covers_point(m: &model::Model, p: [f32; 3], tol: f32) -> bool {
@@ -326,7 +533,13 @@ pub fn collision_floor(c: &misc_data::Col, y: f32, color: [f32; 4]) -> (model::O
         let base = verts.len() as u32;
         for &vi in &f.verts {
             let v = c.verts[vi];
-            verts.push(model::Vertex { pos: [v[0], y, v[2]], nrm: Some([0.0, 1.0, 0.0]), uv: None, col: None, wset: None });
+            verts.push(model::Vertex {
+                pos: [v[0], y, v[2]],
+                nrm: Some([0.0, 1.0, 0.0]),
+                uv: None,
+                col: None,
+                wset: None,
+            });
         }
         for k in 1..f.verts.len().saturating_sub(1) as u32 {
             tris.push([base, base + k, base + k + 1]);
@@ -335,11 +548,25 @@ pub fn collision_floor(c: &misc_data::Col, y: f32, color: [f32; 4]) -> (model::O
     let prims = if tris.is_empty() {
         vec![]
     } else {
-        vec![model::Prim { texture: Some(0), blend: true, additive: false, clamp: (false, false), region: [None, None], tris }]
+        vec![model::Prim {
+            texture: Some(0),
+            blend: true,
+            additive: false,
+            clamp: (false, false),
+            region: [None, None],
+            tris,
+        }]
     };
     (
-        model::Object { name: "ring_surface (reconstructed)".into(), verts, prims, weight_sets: vec![], group: None, flags: 0 },
-        gltf::TexRef { png: vec![], alpha: 0, size: (0, 0), color, ambient: 1.0 },
+        model::Object {
+            name: "ring_surface (reconstructed)".into(),
+            verts,
+            prims,
+            weight_sets: vec![],
+            group: None,
+            flags: 0,
+        },
+        gltf::TexRef { png: vec![], alpha: 0, size: (0, 0), color, ambient: 1.0, specular: [0.0; 3], spec_power: 2.0, mapping_flags: 0 },
     )
 }
 
@@ -355,10 +582,13 @@ pub fn attach_hands(m: &mut model::Model, hands: &model::Model) -> bool {
     let mirror: gltf::M4 = [-1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
     // left-hand local = inv_bind_l * mirror_x * bind_r * right-hand local
     let to_left = gltf::mul(&ib_l, &gltf::mul(&mirror, &bind_r));
-    let xf = |a: &gltf::M4, p: [f32; 3], w: f32| [0, 1, 2].map(|r| a[r] * p[0] + a[4 + r] * p[1] + a[8 + r] * p[2] + a[12 + r] * w);
+    let xf = |a: &gltf::M4, p: [f32; 3], w: f32| {
+        [0, 1, 2].map(|r| a[r] * p[0] + a[4 + r] * p[1] + a[8 + r] * p[2] + a[12 + r] * w)
+    };
     let mut groups: Vec<Vec<model::Object>> = (0..8).map(|_| vec![]).collect();
     for o in &hands.objects {
-        let digits: String = o.name.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+        let digits: String =
+            o.name.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
         let Ok(k) = digits.parse::<usize>() else { continue };
         if k < 8 && !o.prims.is_empty() {
             let mut o = o.clone();
@@ -394,8 +624,18 @@ pub fn attach_hands(m: &mut model::Model, hands: &model::Model) -> bool {
                 l
             })
             .collect();
-        m.attachments.push(model::Attachment { joint: "k_te_l".into(), group: gltf::hand_group(0, k), visible: k == 0, objects: left });
-        m.attachments.push(model::Attachment { joint: "k_te_r".into(), group: gltf::hand_group(1, k), visible: k == 0, objects: objs });
+        m.attachments.push(model::Attachment {
+            joint: "k_te_l".into(),
+            group: gltf::hand_group(0, k),
+            visible: k == 0,
+            objects: left,
+        });
+        m.attachments.push(model::Attachment {
+            joint: "k_te_r".into(),
+            group: gltf::hand_group(1, k),
+            visible: k == 0,
+            objects: objs,
+        });
     }
     true
 }
@@ -436,7 +676,11 @@ pub fn cloth_droop(model: &model::Model, worlds: &[gltf::M4], parents: &[Option<
     }
     for o in &model.objects {
         for set in &o.weight_sets {
-            let hs: Vec<usize> = set.iter().filter(|(b, w)| *w > 0.0 && (*b as usize) < nj).filter_map(|(b, _)| roots[*b as usize]).collect();
+            let hs: Vec<usize> = set
+                .iter()
+                .filter(|(b, w)| *w > 0.0 && (*b as usize) < nj)
+                .filter_map(|(b, _)| roots[*b as usize])
+                .collect();
             for w in hs.windows(2) {
                 let (a, b) = (find(&mut uf, w[0]), find(&mut uf, w[1]));
                 uf[a] = b;
@@ -514,9 +758,15 @@ pub fn cloth_droop(model: &model::Model, worlds: &[gltf::M4], parents: &[Option<
         let v = 1.0 - cs;
         // rotation about axis k (column-major), then about the pivot
         let r3 = [
-            cs + k[0] * k[0] * v, k[1] * k[0] * v + k[2] * sn, k[2] * k[0] * v - k[1] * sn,
-            k[0] * k[1] * v - k[2] * sn, cs + k[1] * k[1] * v, k[2] * k[1] * v + k[0] * sn,
-            k[0] * k[2] * v + k[1] * sn, k[1] * k[2] * v - k[0] * sn, cs + k[2] * k[2] * v,
+            cs + k[0] * k[0] * v,
+            k[1] * k[0] * v + k[2] * sn,
+            k[2] * k[0] * v - k[1] * sn,
+            k[0] * k[1] * v - k[2] * sn,
+            cs + k[1] * k[1] * v,
+            k[2] * k[1] * v + k[0] * sn,
+            k[0] * k[2] * v + k[1] * sn,
+            k[1] * k[2] * v - k[0] * sn,
+            cs + k[2] * k[2] * v,
         ];
         let mut rot: gltf::M4 = gltf::IDENT;
         for col in 0..3 {
@@ -542,7 +792,8 @@ pub fn cloth_droop(model: &model::Model, worlds: &[gltf::M4], parents: &[Option<
 /// authored sticking straight out; rotate each about its attachment end (the vertex nearest to the
 /// joint it is skinned to) so it hangs down, slanting slightly back the way it pointed.
 pub fn hang_ribbons(m: &mut model::Model) {
-    let jpos: Vec<[f32; 3]> = m.joints.iter().map(|j| gltf::invert(&j.inv_bind).map(|w| [w[12], w[13], w[14]]).unwrap_or([0.0; 3])).collect();
+    let jpos: Vec<[f32; 3]> =
+        m.joints.iter().map(|j| gltf::invert(&j.inv_bind).map(|w| [w[12], w[13], w[14]]).unwrap_or([0.0; 3])).collect();
     for o in m.objects.iter_mut().filter(|o| o.name.starts_with("d_") && !o.verts.is_empty()) {
         // dominant joint
         let mut tally = std::collections::BTreeMap::<usize, f32>::new();
@@ -592,7 +843,6 @@ pub fn hang_ribbons(m: &mut model::Model) {
     }
 }
 
-
 /// A texture bank (`TEX` / `TEX_GZ` file path) -> its decoded entries.
 pub type Banks = HashMap<String, Arc<Vec<Option<gltf::TexRef>>>>;
 
@@ -607,7 +857,9 @@ pub fn costume_items(game: &Game, rob_text: &str) -> HashMap<String, Vec<String>
             .iter()
             .find(|f| f.path.starts_with("SLUS_"))
             .and_then(|f| game.read(f).ok())
-            .and_then(|e| crate::fighters::default_items(&e, &addrs).map_err(|e| eprintln!("  warn: costume items: {e:#}")).ok())
+            .and_then(|e| {
+                crate::fighters::default_items(&e, &addrs).map_err(|e| eprintln!("  warn: costume items: {e:#}")).ok()
+            })
             .unwrap_or_default(),
         None => crate::fighters::rob_options(rob_text),
     }
@@ -658,12 +910,23 @@ fn pin_rigid(item: &mut model::Model, body: &model::Model, joint: &str) {
 /// them) and recoloured as the costume: the pieces `rob_option_load` puts on at their body positions. Items without
 /// a model file are left out. An item whose record names colours (`fighters::item_colours`, `set_item_color`
 /// 0x2b7300) has its own change baked in and returns the body's textures it changes (material key, texture).
-pub fn fighter_items(game: &Game, banks: &Banks, rigid: &HashMap<String, String>, item_colours: &HashMap<String, (u32, [u8; 3])>, dir: &str, fdir: &str, ci: usize, code: &str, items: &[String]) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>, Vec<(u32, gltf::TexRef)>)> {
+pub fn fighter_items(
+    game: &Game,
+    banks: &Banks,
+    rigid: &HashMap<String, String>,
+    item_colours: &HashMap<String, (u32, [u8; 3])>,
+    dir: &str,
+    fdir: &str,
+    ci: usize,
+    code: &str,
+    items: &[String],
+) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>, Vec<(u32, gltf::TexRef)>)> {
     let Some((bp, bd, body)) = load_model(game, &format!("{dir}/PS2CH_{code}")) else { return vec![] };
     let colours = default_colours(game, dir, fdir, ci, code).unwrap_or_default();
     let (mut body_tex, _, _, body_bank) = model_textures(&bp, &bd, &body, banks);
     recolour(game, &colours, &bd, body_bank.clone(), banks, &mut body_tex);
-    let file = |m: &str| game.files.iter().find(|f| f.path == format!("{dir}/{m}_{code}.BIN")).and_then(|f| game.read(f).ok());
+    let file =
+        |m: &str| game.files.iter().find(|f| f.path == format!("{dir}/{m}_{code}.BIN")).and_then(|f| game.read(f).ok());
     let (k, j) = (file("K"), file("J"));
     let set = |position: u8, set: u8| -> Vec<fighters::ColourChange> {
         let (Some(k), Some(j)) = (&k, &j) else { return vec![] };
@@ -693,7 +956,11 @@ pub fn fighter_items(game: &Game, banks: &Banks, rigid: &HashMap<String, String>
             if !body_set.is_empty() {
                 let mut bt = body_tex.clone();
                 recolour(game, &body_set, &bd, body_bank.clone(), banks, &mut bt);
-                let mut keys: Vec<_> = bt.keys().copied().filter(|m| body_tex.get(m).map(|t| &t.png) != bt.get(m).map(|t| &t.png)).collect();
+                let mut keys: Vec<_> = bt
+                    .keys()
+                    .copied()
+                    .filter(|m| body_tex.get(m).map(|t| &t.png) != bt.get(m).map(|t| &t.png))
+                    .collect();
                 keys.sort();
                 changed = keys.into_iter().filter_map(|m| Some((m, bt.remove(&m)?))).collect();
             }
@@ -709,16 +976,25 @@ pub fn fighter_items(game: &Game, banks: &Banks, rigid: &HashMap<String, String>
 
 /// A costume's face expressions besides the default `t_kao_00` (`t_kao_01` .. `03`, dropped from the assembled fighter)
 /// each alone on the body's joints, as `rob_face_set` 0x1fc380 swaps them (gameplay/faces.json).
-pub fn fighter_faces(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usize, code: &str) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>)> {
+pub fn fighter_faces(
+    game: &Game,
+    banks: &Banks,
+    dir: &str,
+    fdir: &str,
+    ci: usize,
+    code: &str,
+) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>)> {
     let Some((bp, bd, body)) = load_model(game, &format!("{dir}/PS2CH_{code}")) else { return vec![] };
     let colours = default_colours(game, dir, fdir, ci, code).unwrap_or_default();
     let mut out = vec![];
     for n in 1..4 {
-        let objects: Vec<_> = body.objects.iter().filter(|o| fighters::face_variant(&o.name) == Some(n)).cloned().collect();
+        let objects: Vec<_> =
+            body.objects.iter().filter(|o| fighters::face_variant(&o.name) == Some(n)).cloned().collect();
         if objects.is_empty() {
             continue;
         }
-        let joints = || body.joints.iter().map(|j| model::Joint { name: j.name.clone(), inv_bind: j.inv_bind }).collect();
+        let joints =
+            || body.joints.iter().map(|j| model::Joint { name: j.name.clone(), inv_bind: j.inv_bind }).collect();
         let only = model::Model { objects, joints: joints(), ..Default::default() };
         let skeleton = model::Model { joints: joints(), ..Default::default() };
         let (mut bt, _, _, bk) = model_textures(&bp, &bd, &body, banks);
@@ -732,122 +1008,165 @@ pub fn fighter_faces(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usiz
 /// Authored talking face, with only joints used by the mesh. Its vertices are
 /// already in body bind space; the runtime applies head skinning plus the
 /// facial rig's translation deltas (apply_face_mesh_mat), not a second bind.
-pub fn fighter_talking_face(game: &Game, banks: &Banks, dir: &str, fdir: &str, ci: usize, code: &str) -> Option<(model::Model, HashMap<u32, gltf::TexRef>)> {
+pub fn fighter_talking_face(
+    game: &Game,
+    banks: &Banks,
+    dir: &str,
+    fdir: &str,
+    ci: usize,
+    code: &str,
+) -> Option<(model::Model, HashMap<u32, gltf::TexRef>)> {
     let (path, data, mut m) = load_model(game, &format!("{dir}/KAO_{code}"))?;
     let (mut tex, _, _, bank) = model_textures(&path, &data, &m, banks);
     recolour(game, &default_colours(game, dir, fdir, ci, code).unwrap_or_default(), &data, bank, banks, &mut tex);
     let mut used = std::collections::BTreeSet::new();
     for o in &m.objects {
-        for set in &o.weight_sets { for &(j, w) in set { if w > 0.0 { used.insert(j); } } }
+        for set in &o.weight_sets {
+            for &(j, w) in set {
+                if w > 0.0 {
+                    used.insert(j);
+                }
+            }
+        }
     }
-    if used.is_empty() { return None; }
+    if used.is_empty() {
+        return None;
+    }
     let map: HashMap<_, _> = used.iter().enumerate().map(|(i, &j)| (j, i as u32)).collect();
     for o in &mut m.objects {
-        for set in &mut o.weight_sets { for (j, w) in set { *j = if *w > 0.0 { map[j] } else { 0 }; } }
+        for set in &mut o.weight_sets {
+            for (j, w) in set {
+                *j = if *w > 0.0 { map[j] } else { 0 };
+            }
+        }
     }
-    m.joints = used.iter().map(|&i| model::Joint { name: m.joints[i as usize].name.clone(), inv_bind: crate::rig::identity() }).collect();
+    m.joints = used
+        .iter()
+        .map(|&i| model::Joint { name: m.joints[i as usize].name.clone(), inv_bind: crate::rig::identity() })
+        .collect();
     Some((m, tex))
 }
 
 /// A fighter's costume `code` (in `VF4FILES/CH_<dir>`) as the game shows it: body, costume items, hands; with its
 /// textures and the files it is made of.
-pub fn fighter(game: &Game, banks: &Banks, options: &HashMap<String, Vec<String>>, rigid: &HashMap<String, String>, dir: &str, fdir: &str, ci: usize, code: &str) -> Option<(model::Model, HashMap<u32, gltf::TexRef>, Vec<String>)> {
-            let (bpath, bd, body) = load_model(game, &format!("{dir}/PS2CH_{code}"))?;
-            let colours = default_colours(game, dir, fdir, ci, code).unwrap_or_else(|e| {
-                eprintln!("  warn: {dir} costume {code} colours: {e:#}");
-                vec![]
-            });
-            let (mut bt, _, _, bk) = model_textures(&bpath, &bd, &body, banks);
-            recolour(game, &colours, &bd, bk, banks, &mut bt);
-            let mut parts = vec![(body, bt)];
-            let mut used = vec![bpath.clone()];
-            for item in options.get(&format!("CH_{code}")).into_iter().flatten() {
-                if let Some((ip, id, mut im)) = load_model(game, &format!("{dir}/{item}")) {
-                    if let (Some(j), Some((b, _))) = (rigid.get(item), parts.first()) {
-                        pin_rigid(&mut im, b, j);
-                    }
-                    let (mut it, _, _, ik) = model_textures(&ip, &id, &im, banks);
-                    recolour(game, &colours, &id, ik, banks, &mut it);
-                    parts.push((im, it));
-                    used.push(ip);
-                }
+pub fn fighter(
+    game: &Game,
+    banks: &Banks,
+    options: &HashMap<String, Vec<String>>,
+    rigid: &HashMap<String, String>,
+    dir: &str,
+    fdir: &str,
+    ci: usize,
+    code: &str,
+) -> Option<(model::Model, HashMap<u32, gltf::TexRef>, Vec<String>)> {
+    let (bpath, bd, body) = load_model(game, &format!("{dir}/PS2CH_{code}"))?;
+    let colours = default_colours(game, dir, fdir, ci, code).unwrap_or_else(|e| {
+        eprintln!("  warn: {dir} costume {code} colours: {e:#}");
+        vec![]
+    });
+    let (mut bt, _, _, bk) = model_textures(&bpath, &bd, &body, banks);
+    recolour(game, &colours, &bd, bk, banks, &mut bt);
+    let mut parts = vec![(body, bt)];
+    let mut used = vec![bpath.clone()];
+    for item in options.get(&format!("CH_{code}")).into_iter().flatten() {
+        if let Some((ip, id, mut im)) = load_model(game, &format!("{dir}/{item}")) {
+            if let (Some(j), Some((b, _))) = (rigid.get(item), parts.first()) {
+                pin_rigid(&mut im, b, j);
             }
-            let (mut merged, mut texs) = crate::fighters::merge(parts);
-            hang_ribbons(&mut merged);
-            // hands: the body ends at the wrist; the game draws one of 8 hand shapes from
-            // SHAPE_<code>_TE per hand (00 fist .. 07 open), chosen per frame by the motion
-            if let Some((hp, hd, hm)) = load_model(game, &format!("{dir}/SHAPE_{code}_TE")) {
-                let (ht, ..) = model_textures(&hp, &hd, &hm, banks);
-                if attach_hands(&mut merged, &hm) {
-                    for (id, t) in ht {
-                        texs.insert(id + HAND_TEX_BASE, t);
-                    }
-                    used.push(hp);
-                }
+            let (mut it, _, _, ik) = model_textures(&ip, &id, &im, banks);
+            recolour(game, &colours, &id, ik, banks, &mut it);
+            parts.push((im, it));
+            used.push(ip);
+        }
+    }
+    let (mut merged, mut texs) = crate::fighters::merge(parts);
+    hang_ribbons(&mut merged);
+    // hands: the body ends at the wrist; the game draws one of 8 hand shapes from
+    // SHAPE_<code>_TE per hand (00 fist .. 07 open), chosen per frame by the motion
+    if let Some((hp, hd, hm)) = load_model(game, &format!("{dir}/SHAPE_{code}_TE")) {
+        let (ht, ..) = model_textures(&hp, &hd, &hm, banks);
+        if attach_hands(&mut merged, &hm) {
+            for (id, t) in ht {
+                texs.insert(id + HAND_TEX_BASE, t);
             }
+            used.push(hp);
+        }
+    }
     Some((merged, texs, used))
 }
 
 /// A stage (`code`, model files `VF4FILES/STAGE/<prefix><code>`) as rigid scenery, with its textures, the files it is
 /// made of, the ring floor's height and what of it was rebuilt from the collision (mirror, water, glass floors).
-pub fn arena(game: &Game, banks: &Banks, code: &str, stage_prefix: &str) -> Option<(model::Model, HashMap<u32, gltf::TexRef>, Vec<String>, f32, Option<&'static str>)> {
-        let mut parts = vec![];
-        let mut used = vec![];
-        if let Some((p, d, m)) = load_model(game, &format!("VF4FILES/STAGE/{stage_prefix}{code}")) {
-            let (t, ..) = model_textures(&p, &d, &m, banks);
-            parts.push((m, t));
-            used.push(p);
-        }
-        if parts.is_empty() {
-            return None;
-        }
-        // ring floor height from the stage collision (the authoritative fighting plane)
-        let col = game
-            .files
-            .iter()
-            .find(|f| f.path.ends_with(&format!("/{}ST_{code}_COL.BIN", if stage_prefix == "EVOPS2_ST_" { "EVO" } else { "" })) || (code == "TRA" && f.path.ends_with("/ST_TRA1_COL.BIN")))
-            .and_then(|f| game.read(f).ok())
-            .and_then(|d| misc_data::parse_col(&d).ok());
-        let floor_y = col
-            .as_ref()
-            .map(|c| misc_data::col_to_json(c, code)["floor_height"].as_f64().unwrap_or(4.0) as f32)
-            .unwrap_or(4.0);
-        let mut reconstructed = None;
-        if code == "UMI" && stage_prefix == "EVOPS2_ST_" {
-            let (obj, tex) = crate::sand::export(game, banks).ok()?;
-            parts.push((model::Model { objects: vec![obj], ..Default::default() }, HashMap::from([(0, tex)])));
-            reconstructed = Some("initial sand surface");
-        }
-        if let Some(c) = &col {
-            let samples = [[0.0, 0.0], [2.0, 2.0], [-2.0, -1.0], [3.0, -2.5], [-2.5, 3.0]];
-            let covered = samples.iter().filter(|[x, z]| covers_point(&parts[0].0, [*x, floor_y, *z], 0.7)).count();
-            if covered <= 1 && reconstructed.is_none() {
-                // Palace (mirror floor), Island (water) and Aquarium (glass): the game draws the
-                // fighting surface at run time; rebuild it from the collision floor polygons
-                let (what, color) = match code {
-                    "VIP" => ("reflective floor", [0.10, 0.09, 0.14, 0.38]),
-                    "UMI" => ("water surface", [0.45, 0.72, 0.78, 0.42]),
-                    _ => ("glass floor", [0.62, 0.82, 0.92, 0.28]),
-                };
-                let (obj, tex) = collision_floor(c, floor_y, color);
-                if !obj.prims.is_empty() {
-                    let mut t = HashMap::new();
-                    t.insert(0u32, tex);
-                    parts.push((model::Model { objects: vec![obj], ..Default::default() }, t));
-                    reconstructed = Some(what);
-                }
+pub fn arena(
+    game: &Game,
+    banks: &Banks,
+    code: &str,
+    stage_prefix: &str,
+) -> Option<(model::Model, HashMap<u32, gltf::TexRef>, Vec<String>, f32, Option<&'static str>)> {
+    let mut parts = vec![];
+    let mut used = vec![];
+    if let Some((p, d, m)) = load_model(game, &format!("VF4FILES/STAGE/{stage_prefix}{code}")) {
+        let (t, ..) = model_textures(&p, &d, &m, banks);
+        parts.push((m, t));
+        used.push(p);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    // ring floor height from the stage collision (the authoritative fighting plane)
+    let col = game
+        .files
+        .iter()
+        .find(|f| {
+            f.path.ends_with(&format!("/{}ST_{code}_COL.BIN", if stage_prefix == "EVOPS2_ST_" { "EVO" } else { "" }))
+                || (code == "TRA" && f.path.ends_with("/ST_TRA1_COL.BIN"))
+        })
+        .and_then(|f| game.read(f).ok())
+        .and_then(|d| misc_data::parse_col(&d).ok());
+    let floor_y = col
+        .as_ref()
+        .map(|c| misc_data::col_to_json(c, code)["floor_height"].as_f64().unwrap_or(4.0) as f32)
+        .unwrap_or(4.0);
+    let mut reconstructed = None;
+    if code == "UMI" && stage_prefix == "EVOPS2_ST_" {
+        let (obj, tex) = crate::sand::export(game, banks).ok()?;
+        parts.push((model::Model { objects: vec![obj], ..Default::default() }, HashMap::from([(0, tex)])));
+        reconstructed = Some("initial sand surface");
+    }
+    if let Some(c) = &col {
+        let samples = [[0.0, 0.0], [2.0, 2.0], [-2.0, -1.0], [3.0, -2.5], [-2.5, 3.0]];
+        let covered = samples.iter().filter(|[x, z]| covers_point(&parts[0].0, [*x, floor_y, *z], 0.7)).count();
+        if covered <= 1 && reconstructed.is_none() {
+            // Palace (mirror floor), Island (water) and Aquarium (glass): the game draws the
+            // fighting surface at run time; rebuild it from the collision floor polygons
+            let (what, color) = match code {
+                "VIP" => ("reflective floor", [0.10, 0.09, 0.14, 0.38]),
+                "UMI" => ("water surface", [0.45, 0.72, 0.78, 0.42]),
+                _ => ("glass floor", [0.62, 0.82, 0.92, 0.28]),
+            };
+            let (obj, tex) = collision_floor(c, floor_y, color);
+            if !obj.prims.is_empty() {
+                let mut t = HashMap::new();
+                t.insert(0u32, tex);
+                parts.push((model::Model { objects: vec![obj], ..Default::default() }, t));
+                reconstructed = Some(what);
             }
         }
-        let (merged, texs) = crate::fighters::merge_ex(parts, false);
-        // stages are rigid scenery: drop the per-object matrix list so no skin is written
-        let merged = model::Model { objects: merged.objects, scenery: true, ..Default::default() };
+    }
+    let (merged, texs) = crate::fighters::merge_ex(parts, false);
+    // stages are rigid scenery: drop the per-object matrix list so no skin is written
+    let merged = model::Model { objects: merged.objects, scenery: true, ..Default::default() };
     Some((merged, texs, used, floor_y, reconstructed))
 }
 
 /// A stage's effect objects (Evolution: `STAGE/EVOEF_<code>` and `EVOEF2_<code>`, members of its EVOPS2_ST_<code>
 /// archive; the `efc_*` effects put them by object number: ROME's sky, TRA's fence posts, ...): per file its rigid
 /// model (objects `obj_<n>` as in the stage glbs) and its GID group names.
-pub fn effect_models(game: &Game, banks: &Banks, code: &str) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>, Vec<String>)> {
+pub fn effect_models(
+    game: &Game,
+    banks: &Banks,
+    code: &str,
+) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>, Vec<String>)> {
     let mut out = vec![];
     for prefix in ["EVOEF_", "EVOEF2_"] {
         let stem = format!("VF4FILES/STAGE/{prefix}{code}");
@@ -861,14 +1180,25 @@ pub fn effect_models(game: &Game, banks: &Banks, code: &str) -> Vec<(String, mod
             .and_then(|f| game.read(f).ok())
             .and_then(|d| misc_data::parse_gid(&d).ok())
             .unwrap_or_default();
-        out.push((format!("{prefix}{code}"), model::Model { objects: merged.objects, scenery: true, ..Default::default() }, texs, gid));
+        out.push((
+            format!("{prefix}{code}"),
+            model::Model { objects: merged.objects, scenery: true, ..Default::default() },
+            texs,
+            gid,
+        ));
     }
     out
 }
 
 /// The colour changes of a costume without a player card (`fighters::default_colours`), from its archive's members k
 /// and j; none for VF4 (no such members).
-pub fn default_colours(game: &Game, dir: &str, fdir: &str, costume: usize, code: &str) -> Result<Vec<fighters::ColourChange>> {
+pub fn default_colours(
+    game: &Game,
+    dir: &str,
+    fdir: &str,
+    costume: usize,
+    code: &str,
+) -> Result<Vec<fighters::ColourChange>> {
     let file = |m: &str| game.files.iter().find(|f| f.path == format!("{dir}/{m}_{code}.BIN"));
     let (Some(k), Some(j)) = (file("K"), file("J")) else { return Ok(vec![]) };
     fighters::default_colours(fdir, costume, &game.read(k)?, &game.read(j)?)
@@ -878,7 +1208,14 @@ pub fn default_colours(game: &Game, dir: &str, fdir: &str, costume: usize, code:
 /// (`fighters::bank_ids`) is a change's key takes the pixels of the entry with the swap id, then `change_pixel_color`
 /// 0x1d9e30 (`fighters::tune_texel_hls`) unless lum, sat and hue are all 0; a change's material colour is baked into
 /// the pixels. Every material on that entry shows it.
-pub fn recolour(game: &Game, changes: &[fighters::ColourChange], model: &[u8], bank: Option<String>, banks: &Banks, texs: &mut HashMap<u32, gltf::TexRef>) {
+pub fn recolour(
+    game: &Game,
+    changes: &[fighters::ColourChange],
+    model: &[u8],
+    bank: Option<String>,
+    banks: &Banks,
+    texs: &mut HashMap<u32, gltf::TexRef>,
+) {
     if changes.is_empty() {
         return;
     }
@@ -890,12 +1227,25 @@ pub fn recolour(game: &Game, changes: &[fighters::ColourChange], model: &[u8], b
         let decoded = banks.get(&bank).context("bank not decoded")?;
         let mats = texid::parse_materials(model)?;
         for (m, tr) in texs.iter_mut() {
-            let Some(id) = mats.get(*m as usize).and_then(|mt| ids.get(usize::try_from(mt.tex).ok()?)) else { continue };
+            let Some(id) = mats.get(*m as usize).and_then(|mt| ids.get(usize::try_from(mt.tex).ok()?)) else {
+                continue;
+            };
             for c in changes.iter().filter(|c| c.key == *id) {
                 if c.swap != -1 {
-                    let src = ids.iter().position(|&i| i == c.swap).and_then(|k| decoded.get(k)).and_then(|t| t.as_ref())
+                    let src = ids
+                        .iter()
+                        .position(|&i| i == c.swap)
+                        .and_then(|k| decoded.get(k))
+                        .and_then(|t| t.as_ref())
                         .with_context(|| format!("swap texture {} not in {bank}", c.swap))?;
-                    *tr = gltf::TexRef { png: src.png.clone(), alpha: src.alpha, color: tr.color, size: src.size, ambient: tr.ambient };
+                    *tr = gltf::TexRef {
+                        png: src.png.clone(),
+                        alpha: src.alpha,
+                        color: tr.color,
+                        size: src.size,
+                        ambient: tr.ambient,
+                        specular: tr.specular, spec_power: tr.spec_power, mapping_flags: tr.mapping_flags,
+                    };
                 }
                 if (c.lum, c.sat, c.hue, c.colour) != (0, 0, 0, None) {
                     let mut dec = png::Decoder::new(std::io::Cursor::new(&tr.png[..])).read_info()?;

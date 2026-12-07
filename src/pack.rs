@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 pub const KIND: &str = "vf4";
 /// The pack's layout and content version (the engine asks to convert again when it is older).
-pub const FORMAT: i64 = 11;
+pub const FORMAT: i64 = 13;
 /// The folder of the files the game reads (its game root).
 pub const ASSETS: &str = "assets";
 
@@ -123,6 +123,9 @@ fn banks(game: &Game) -> Banks {
                     color: [1.0; 4],
                     size: (e.image.w, e.image.h),
                     ambient: 1.0,
+                    specular: [0.0; 3],
+                    spec_power: 2.0,
+                    mapping_flags: 0,
                 })
             })
             .collect();
@@ -479,6 +482,17 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
     }
     // Keep the original text together with its subset font. FTS layout tags
     // remain declarative data for OpenKumite's native window renderer.
+    if let Some(file) = game.files.iter().find(|f| f.path.eq_ignore_ascii_case("VF4FILES/FTX_US/KANJI_COM.FTX")) {
+        let font = crate::misc::decode_ftx(&game.read(file)?)?;
+        let atlas = font.atlas.context("comment keyboard font atlas")?;
+        let image = "ui/text/kanji_com.png";
+        put(image, &atlas.to_png()?)?;
+        put(
+            "ui/text/kanji_com.json",
+            &serde_json::to_vec(&json!({"format": "vf4evo_font_strings", "image": image,
+            "size": [atlas.w, atlas.h], "glyphs": font.glyphs, "strings": []}))?,
+        )?;
+    }
     for f in &game.files {
         let up = f.path.to_ascii_uppercase();
         let Some(stem) = up.strip_prefix("VF4FILES/FTX_US/").and_then(|s| s.strip_suffix(".FTS")) else { continue };

@@ -14,6 +14,107 @@ use std::collections::HashMap;
 /// segment: 0xff000 in SLUS_203.23, 0xfff80 in SLUS_206.16).
 struct Elf<'a>(&'a [u8], usize);
 
+/// Authored secondary-bone chains and per-joint tuning, addressed by names so
+/// assembled costume/item meshes need not retain the PS2's matrix slot numbers.
+pub fn parse_secondary_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let symbols = crate::charlogic::elf_symbols(data)?;
+    let names: HashMap<_, _> = symbols.iter().map(|(at, _, name)| (*at as usize, name.as_str())).collect();
+    let mut costumes = Map::new();
+    for (at, _, name) in &symbols {
+        let Some(suffix) = name.strip_prefix("osage3_tbl_CH_") else { continue };
+        let Some(code) = suffix.split('_').next() else { continue };
+        // Retail extra-costume BSS parameter arrays are not file-backed.
+        let params = symbols.iter().find(|(_, _, n)| *n == format!("{}_osage3_param", code.to_lowercase())).map(|s| s.0 as usize).filter(|p| *p < 0x736af0).unwrap_or(0x4957a0);
+        let mut chains = Vec::new();
+        for i in 0..64 {
+            let chain = e.u32(*at as usize + i * 4)? as usize;
+            if chain == 0 { break; }
+            let mut root = Value::Null;
+            let mut joints = Vec::new();
+            for j in 0..128 {
+                let kind = e.u32(chain + j * 8)?;
+                let p = e.u32(chain + j * 8 + 4)? as usize;
+                anyhow::ensure!(kind <= 4, "invalid secondary chain opcode");
+                if kind == 1 {
+                    let slot = e.u32(p)? as usize;
+                    anyhow::ensure!(slot < 25, "invalid secondary root slot");
+                    root = json!({"joint": e.cstr(e.u32(0x46fcb0 + slot * 4)? as usize, 64)?, "position": e.f32s(p + 4, 3)?, "angles": e.i16s(p + 16, 3)?});
+                } else if kind != 2 {
+                    let symbol = names.get(&p).ok_or_else(|| anyhow!("unnamed secondary joint {p:#x}"))?;
+                    let Some((_, joint)) = symbol.rsplit_once("_j_ex_") else { bail!("unknown secondary joint {symbol}") };
+                    let index = e.u32(p + 12)? as usize;
+                    anyhow::ensure!(index < 100, "secondary parameter index");
+                    let param = params + index * 24;
+                    joints.push(json!({"joint": format!("j_ex_{joint}"), "length": e.f32(p)?, "link": e.i32(p + 4)?,
+                        "pull": e.f32(param + 4)?, "drag": e.f32(param + 8)?, "gravity": e.f32(param + 12)?,
+                        "limits": e.i16s(param, 2)?, "rest_angles": e.i16s(param + 16, 2)?}));
+                }
+                if kind == 0 || kind == 4 { break; }
+            }
+            anyhow::ensure!(!root.is_null() && !joints.is_empty() && joints.len() < 128, "invalid secondary chain");
+            chains.push(json!({"root": root, "joints": joints}));
+        }
+        anyhow::ensure!(chains.len() < 64, "unterminated secondary table");
+        costumes.insert(code.to_string(), json!(chains));
+    }
+    Ok(json!({"format": "vf4evo_secondary", "gravity": f32::from_bits(0x3b443e72), "costumes": costumes,
+        "source": {"step": 0x2b5920, "init": 0x2b6450}}))
+}
+
+/// Include the default costume accessories' OSGT chains (e.g. Lau's braid).
+/// Pointers in OSGT are relative to the payload after its 16-byte header.
+pub fn parse_secondary_with_items_evo(data: &[u8], read: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Value> {
+    let mut result = parse_secondary_evo(data)?;
+    let e = elf_of(data);
+    let symbols = crate::charlogic::elf_symbols(data)?;
+    let addrs = crate::version::Version::EvoUsa.addrs();
+    let defaults = crate::fighters::default_items(data, &addrs)?;
+    for (costume, items) in defaults {
+        let code = costume.strip_prefix("CH_").unwrap_or(&costume);
+        let Some(params) = symbols.iter().find(|(_, _, n)| *n == format!("{}_osage3_param", code.to_lowercase())).map(|s|s.0 as usize) else {continue};
+        if params >= 0x736af0 {continue;}
+        for name in items {
+            let Some(bytes) = read(&format!("{name}.ITM")) else {continue};
+            if !bytes.starts_with(b"OSGT") || bytes.len() < 24 {continue;}
+            let item = Elf(&bytes[16..], 0);
+            for n in 0..64 {
+                let chain = item.u32(n * 4)? as usize;
+                if chain == 0 {break;}
+                let mut root = Value::Null;
+                let mut links = Vec::new();
+                for k in 0..128 {
+                    let kind = item.u32(chain + k * 8)?;
+                    let p = item.u32(chain + k * 8 + 4)? as usize;
+                    anyhow::ensure!(kind <= 4, "invalid OSGT opcode in {name}");
+                    if kind == 1 {
+                        let slot = item.u32(p)? as usize;
+                        anyhow::ensure!(slot < addrs.joint_count, "invalid OSGT root in {name}");
+                        root = json!({"joint":e.cstr(e.u32(addrs.joint_names + slot * 4)? as usize,64)?,
+                            "position":item.f32s(p+4,3)?, "angles":item.i16s(p+16,3)?});
+                    } else if kind != 2 {
+                        let slot = item.u32(p+8)? as usize;
+                        let index = item.u32(p+12)? as usize;
+                        anyhow::ensure!(slot < addrs.joint_count && index < 100, "invalid OSGT link in {name}");
+                        let param = params + index * 24;
+                        links.push(json!({"joint":e.cstr(e.u32(addrs.joint_names+slot*4)? as usize,64)?,
+                            "length":item.f32(p)?,"link":item.i32(p+4)?,"pull":e.f32(param+4)?,
+                            "drag":e.f32(param+8)?,"gravity":e.f32(param+12)?,
+                            "limits":e.i16s(param,2)?,"rest_angles":e.i16s(param+16,2)?}));
+                    }
+                    if kind == 0 || kind == 4 {break;}
+                }
+                anyhow::ensure!(!root.is_null() && !links.is_empty() && links.len()<128,"invalid OSGT chain in {name}");
+                let chains = result["costumes"][code].as_array_mut().ok_or_else(||anyhow!("no body chains for {code}"))?;
+                // An accessory can replace body joints as well as add new ones.
+                chains.retain(|c| !c["joints"].as_array().is_some_and(|joints|joints.iter().any(|j|links.iter().any(|l|l["joint"]==j["joint"]))));
+                chains.push(json!({"root":root,"joints":links,"item":name}));
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Evolution's breakable fence placement (efc_fence_def_disp 0x279440).
 /// Bank 1 is EVOEF2; object numbers are display groups, not mesh indices.
 pub fn parse_fences_evo(data: &[u8]) -> Result<Value> {
@@ -29,7 +130,10 @@ pub fn parse_fences_evo(data: &[u8]) -> Result<Value> {
                 let position = e.f32s(p, 3)?;
                 let object = e.i32(p + 0x10)?;
                 let remnant = e.i32(p + 0x14)?;
-                if position.iter().any(|v| !v.is_finite() || v.abs() > 100.0) || !(0..4096).contains(&object) || !(-1..4096).contains(&remnant) {
+                if position.iter().any(|v| !v.is_finite() || v.abs() > 100.0)
+                    || !(0..4096).contains(&object)
+                    || !(-1..4096).contains(&remnant)
+                {
                     bail!("invalid {code} fence {i}");
                 }
                 entries.push(json!({"position": position, "yaw": e.i16(p + 0xc)?,
@@ -37,10 +141,36 @@ pub fn parse_fences_evo(data: &[u8]) -> Result<Value> {
             }
             lists.push(entries);
         }
-        stages.insert(code.into(), json!({"file": format!("stages/effects/evoef2_{}.glb", code.to_lowercase()),
-            "panels": lists[0], "posts": lists[1]}));
+        let motion_table = if code == "ROM" { 0x44d548 } else { 0x44e2c8 };
+        let animations = (0..2).map(|i| {
+            let groups = terminated_groups(&e, e.u32(motion_table + i * 4)? as usize, 64)?;
+            let mut skip = Vec::new();
+            if i == 0 {
+                let at = if code == "ROM" { 0x450390 } else { 0x450370 };
+                for k in 0..32 { let node = e.i16(at + k * 2)?; if node < 0 { break; } skip.push(node); }
+            }
+            Ok(json!({"motion": if code == "ROM" { 37 + i } else { 35 + i }, "groups": groups, "skip": skip}))
+        }).collect::<Result<Vec<_>>>()?;
+        stages.insert(
+            code.into(),
+            json!({"file": format!("stages/effects/evoef2_{}.glb", code.to_lowercase()),
+            "panels": lists[0], "posts": lists[1], "animations": animations}),
+        );
     }
-    Ok(json!({"format": "vf4evo_fences", "source": "SLUS_206.16 efc_rom_fence_roots / efc_yam_fence_roots", "stages": stages}))
+    Ok(
+        json!({"format": "vf4evo_fences", "source": "SLUS_206.16 efc_rom_fence_roots / efc_yam_fence_roots", "stages": stages}),
+    )
+}
+
+fn terminated_groups(e: &Elf<'_>, pointer: usize, limit: usize) -> Result<Vec<i32>> {
+    let mut groups = Vec::new();
+    for i in 0..limit {
+        let group = e.i32(pointer + i * 4)?;
+        if group == -1 { return Ok(groups); }
+        anyhow::ensure!((-2..4096).contains(&group), "invalid effect group");
+        groups.push(group);
+    }
+    bail!("unterminated effect group list")
 }
 
 /// Evolution's motion-branch input tables, read by rct_select_mhsub (0x1ee840).
@@ -50,10 +180,12 @@ pub fn parse_fences_evo(data: &[u8]) -> Result<Value> {
 pub fn parse_input_evo(data: &[u8]) -> Result<Value> {
     let elf = elf_of(data);
     let table = |va: usize, count: usize| -> Result<Vec<[u16; 3]>> {
-        (0..count).map(|i| {
-            let at = va + i * 6;
-            Ok([elf.i16(at)? as u16, elf.i16(at + 2)? as u16, elf.i16(at + 4)? as u16])
-        }).collect()
+        (0..count)
+            .map(|i| {
+                let at = va + i * 6;
+                Ok([elf.i16(at)? as u16, elf.i16(at + 2)? as u16, elf.i16(at + 4)? as u16])
+            })
+            .collect()
     };
     let conditions = table(0x548960, 54)?;
     let holds = table(0x3e86b0, 16)?;
@@ -64,6 +196,224 @@ pub fn parse_input_evo(data: &[u8]) -> Result<Value> {
         "source": {"boot": "SLUS_206.16", "conditions": 0x548960, "holds": 0x3e86b0, "reader": 0x1ee840}}))
 }
 
+/// Command Training's two-fighter placements, selected by cmtrResetRobPosition
+/// (0x327370). Keep PS2 yaw units; the native engine converts coordinates.
+pub fn parse_command_training_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let mut groups = Map::new();
+    for (name, base, count) in
+        [("special", 0x58a870, 5), ("response", 0x58a910, 2), ("down", 0x58a950, 8), ("side", 0x58aa50, 2)]
+    {
+        let mut pairs = Vec::new();
+        for pair in 0..count {
+            let mut fighters = Vec::new();
+            for seat in 0..2 {
+                let at = base + pair * 32 + seat * 16;
+                let position = e.f32s(at + 4, 3)?;
+                if position.iter().any(|v| !v.is_finite() || v.abs() > 100.0) {
+                    bail!("invalid Command Training position {name}/{pair}/{seat}");
+                }
+                fighters.push(json!({"yaw": e.i16(at + 2)? as u16, "position": position}));
+            }
+            pairs.push(fighters);
+        }
+        groups.insert(name.into(), json!(pairs));
+    }
+    let mut drinks = Vec::new();
+    for i in 0..64 {
+        let at = 0x58b610 + i * 4;
+        let id = e.i16(at)? as u16;
+        if id == 0 {
+            break;
+        }
+        let count = e.i16(at + 2)? as u16;
+        if count > 40 {
+            bail!("invalid Command Training drink requirement");
+        }
+        drinks.push([id, count]);
+    }
+    if drinks.is_empty() || drinks.len() == 64 {
+        bail!("unterminated Command Training drink requirements");
+    }
+    let mut cameras = Vec::new();
+    for i in 0..7 {
+        let preset = e.f32s(0x58aa90 + i * 48, 12)?;
+        if preset.iter().any(|v| !v.is_finite() || v.abs() > 100.0) {
+            bail!("invalid Command Training camera");
+        }
+        cameras.push(preset);
+    }
+    // entCmdTrnAttackMode's Dural choices. Command Training's enemy table
+    // assigns Dural to every playable fighter; these are pad sequences.
+    let mut dummy_attacks = Vec::new();
+    for (state, address) in [
+        0x4a9420, 0x4abcd0, 0x4aaa70, 0x4a9630, 0x4a9410, 0x4abbd0, 0x4a9f90, 0x4a9750, 0x4a9730, 0x4aab00, 0x4abdb0,
+        0x4b0430, 0x4a9740, 0x4b0400, 0x4b0410, 0x4b0420, 0x4b0440, 0x4b0450, 0x4b0460, 0x4b0470, 0x4b0480,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, address)| (index + 30, address))
+    .chain([(5, 0x4b0460), (6, 0x4b0470)])
+    {
+        let mut steps = Vec::new();
+        let mut ended = false;
+        for i in 0..64 {
+            let pad = e.u32(address + i * 8)?;
+            let frames = e.u32(address + i * 8 + 4)?;
+            if pad == 0 && frames == 0 {
+                ended = true;
+                break;
+            }
+            if pad > 255 || !(1..=600).contains(&frames) {
+                bail!("invalid Command Training dummy input");
+            }
+            steps.push(json!({"pad": pad, "frames": frames}));
+        }
+        if !ended || steps.is_empty() {
+            bail!("unterminated Command Training dummy input");
+        }
+        dummy_attacks.push(json!({"state": state, "steps": steps}));
+    }
+    // entCmdTrnForwardMode approaches before the ground-attack countdown.
+    let mut approach_steps = Vec::new();
+    for i in 0..4 {
+        let at = 0x4a9670 + i * 8;
+        approach_steps.push(json!({"pad": e.u32(at)?, "frames": e.u32(at + 4)?}));
+    }
+    if e.u32(0x4a9690)? != 0 || e.u32(0x4a9694)? != 0 {
+        bail!("unterminated training approach");
+    }
+    let ground_approach = json!({
+        "start_distance": f32::from_bits((e.u32(0x2d37a0)? & 0xffff) << 16),
+        "stop_distance": f32::from_bits((e.u32(0x2d13a4)? & 0xffff) << 16),
+        "steps": approach_steps
+    });
+    // entCmdTrnCounterYarareMode avoids selected opening strikes before
+    // offering a counter-hit on the follow-up. These are ordinary pad inputs.
+    let mut counter_guards = Vec::new();
+    for (character_at, exercise_at, move_at, script) in [
+        (0x2d16b0, 0x2d16d0, 0x2d16e4, 0x4a9640),
+        (0x2d17e0, 0x2d17fc, 0x2d1810, 0x4a9640),
+        (0x2d17e0, 0x2d1914, 0x2d1928, 0x4a93c0),
+        (0x2d17e0, 0x2d1914, 0x2d1a2c, 0x4a93a0),
+    ] {
+        let immediate = |address| -> Result<u32> { Ok(e.u32(address)? & 0xffff) };
+        let pad = e.u32(script)?;
+        if pad > 255 || e.u32(script + 4)? != 1 || e.u32(script + 8)? != 0 || e.u32(script + 12)? != 0 {
+            bail!("invalid Command Training counter guard");
+        }
+        counter_guards.push(json!({"character": immediate(character_at)?, "exercise": immediate(exercise_at)?, "move_number": immediate(move_at)?, "pad": pad}));
+    }
+    // entCmdTrnNoActCheck (0x2d3860) ducks Jeffry's opening high kick in
+    // the kick-to-throw exercise, then stands for the second kick.
+    let neutral_guards = [json!({
+        "character": e.u32(0x2d3720)? & 0xffff,
+        "exercise": e.u32(0x2d3880)? & 0xffff,
+        "move_number": e.u32(0x2d38a0)? & 0xffff,
+        "pad": e.u32(0x4a9640)?
+    })];
+    // entCmdTrnNoActCheck also approaches Vanessa's early reverse kicks,
+    // allowing the authored kick-to-catch continuation to connect.
+    let reactive_approaches = [json!({
+        "character": e.u32(0x2d39d0)? & 0xffff,
+        "exercises": [e.u32(0x2d39e0)? & 0xffff, e.u32(0x2d39e8)? & 0xffff],
+        "motions": [e.u32(0x2d3a30)? & 0xffff, e.u32(0x2d3a38)? & 0xffff],
+        "before_frame": e.u32(0x2d3a20)? & 0xffff,
+        "max_distance": f32::from_bits(((e.u32(0x2d3a00)? & 0xffff) << 16) | (e.u32(0x2d3a04)? & 0xffff))
+    })];
+    // entCmdTrnPaiVsPaiMode supplies a real reversal input before contact;
+    // the player's P+G then counters that paired reversal.
+    let counter_reversal = json!({
+        "distance": f32::from_bits(((e.u32(0x2d152c)? & 0xffff) << 16) | (e.u32(0x2d1534)? & 0xffff)),
+        "lead_frames": -(e.u32(0x2d1564)? as u16 as i16),
+        "short_window": e.u32(0x2d1570)? & 0xffff,
+        "mask": ((e.u32(0x2d1580)? & 0xffff) << 16) | (e.u32(0x2d1584)? & 0xffff),
+        "mid_levels": [e.u32(0x2d1594)? & 0xffff, e.u32(0x2d159c)? & 0xffff],
+        "mid": {"pad": e.u32(0x4b04a0)?, "frames": e.u32(0x4b04a4)?},
+        "other": {"pad": e.u32(0x4b0490)?, "frames": e.u32(0x4b0494)?}
+    });
+    // cmtrCpudemoInit starts Kage's stance reversals early so the stance
+    // entry finishes before the dummy's independently timed kick.
+    let demo_timing = json!({
+        "default": e.u32(0x328bfc)? & 0xffff,
+        "overrides": [{"character": e.u32(0x328c48)? & 0xffff,
+            "exercises": [e.u32(0x328c64)? & 0xffff, e.u32(0x328c6c)? & 0xffff],
+            "delay": e.u32(0x328c78)? & 0xffff}]
+    });
+    // Training's controller and input-strip artwork. Keep sprite rectangles
+    // and authored positions in the pack, not approximations in the frontend.
+    let rectangles = |base: usize, count: usize, size: f64| -> Result<Vec<Vec<f64>>> {
+        (0..count)
+            .map(|i| {
+                let r = e.f32s(base + i * 16, 4)?;
+                if r.iter().any(|v| !v.is_finite() || *v < 0.0)
+                    || r[2] <= 0.0
+                    || r[3] <= 0.0
+                    || r[0] + r[2] > size
+                    || r[1] + r[3] > size
+                {
+                    bail!("invalid training input sprite");
+                }
+                Ok(r)
+            })
+            .collect()
+    };
+    let input_display = json!({
+        "controller_atlas": "ui/scroll/_tra_com_lever.png",
+        "controller_sprites": rectangles(0x4ba240, 20, 256.0)?,
+        "command_sprites": rectangles(0x543ac0, 14, 256.0)?,
+        "stick_offsets": (1..10).map(|i| e.f32s(0x4c1008 + i * 8, 2)).collect::<Result<Vec<_>>>()?,
+        "stick_centers": (1..10).map(|i| e.f32s(0x4c0fc0 + i * 8, 2)).collect::<Result<Vec<_>>>()?,
+        "buttons": (0..3).map(|i| {
+            let at = 0x4c1060 + i * 12;
+            Ok(json!({"mask": e.i16(at)?, "released": e.u8(at + 2)?, "pressed": e.u8(at + 3)?, "x": e.f32s(at + 4, 1)?[0]}))
+        }).collect::<Result<Vec<_>>>()?,
+        "pulse_alpha": (0..16).map(|i| e.u8(0x4c0fb0 + i)).collect::<Result<Vec<_>>>()?,
+        "direction_effects": (0..9).map(|i| (0..5).map(|j| Ok(e.u8(0x4c0f80 + i * 5 + j)? as i8)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
+        "source": {"controller": 0x3359e0, "events": 0x32e710, "timeline": 0x32e290}
+    });
+    Ok(
+        json!({"format": "vf4evo_command_training", "placements": groups, "drink_requirements": drinks, "cameras": cameras, "dummy_attacks": dummy_attacks, "counter_guards": counter_guards, "neutral_guards": neutral_guards, "ground_approach": ground_approach, "reactive_approaches": reactive_approaches, "counter_reversal": counter_reversal, "demo_timing": demo_timing, "input_display": input_display,
+        "source": {"boot": "SLUS_206.16", "reader": 0x327370, "tables": [0x58a870, 0x58a910, 0x58a950, 0x58aa50]}}),
+    )
+}
+
+/// Situation-dependent throw fallbacks (rcc_attack_hit_sub_nage, 0x1f9100)
+/// and character reach (rob_info_calc_nage_flag, 0x20d8f0).
+pub fn parse_throws_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let mut fallback = Vec::new();
+    for i in 0..32 {
+        let at = 0x3e8720 + i * 16;
+        let eligibility = e.u32(at)?;
+        if eligibility == 0 {
+            break;
+        }
+        let link = e.u32(at + 4)?;
+        let offset = e.u32(at + 8)?;
+        let basic = e.u8(at + 12)? as i8;
+        if !matches!(offset, 0 | 0x10000) || !(-1..92).contains(&basic) {
+            bail!("invalid throw fallback {i}");
+        }
+        fallback.push(json!({"eligibility": eligibility, "link": link, "offset": offset, "basic": basic}));
+    }
+    if fallback.is_empty() || fallback.len() == 32 {
+        bail!("unterminated throw fallback table");
+    }
+    let mut ranges = Vec::new();
+    for character in 0..17 {
+        let at = 0x56df70 + character * 0x48;
+        let pair = e.f32s(at + 0x18, 2)?;
+        if pair.iter().any(|v| !v.is_finite() || *v <= 0.0 || *v > 4.0) {
+            bail!("invalid throw reach {character}");
+        }
+        ranges.push(pair);
+    }
+    Ok(json!({"format": "vf4evo_throws", "fallback": fallback, "ranges": ranges,
+        "source": {"boot": "SLUS_206.16", "table": 0x3e8720, "characters": 0x56df70,
+            "selection": 0x1f9100, "eligibility": 0x20d8f0}}))
+}
+
 /// Evolution's authored winner cameras. Eight Hermite channels are eye XYZ,
 /// target XYZ, roll and FOV. Keys store frame, incoming/outgoing tangent and
 /// value; calc_curve_value16_camera (0x2a9580) evaluates time in seconds.
@@ -72,7 +422,9 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
     let half = |at| -> Result<f32> {
         let h = e.i16(at)? as u16 as u32;
         let v = if h == 0 { 0.0 } else { f32::from_bits((((h & 0x7fff) << 13) + 0x3800_0000) | ((h & 0x8000) << 16)) };
-        if !v.is_finite() { bail!("non-finite camera value at {at:#x}"); }
+        if !v.is_finite() {
+            bail!("non-finite camera value at {at:#x}");
+        }
         Ok(v)
     };
     let mut cameras = Vec::new();
@@ -93,13 +445,17 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
             let mut keys = Vec::new();
             if curve != 0 {
                 let count = e.i16(curve)? as u16 as usize;
-                if count == 0 || count > 1024 { bail!("bad camera key count {id}/{axis}"); }
+                if count == 0 || count > 1024 {
+                    bail!("bad camera key count {id}/{axis}");
+                }
                 let keys_at = e.u32(curve + 4)? as usize;
                 let mut last = i32::from(i16::MIN) - 1;
                 for k in 0..count {
                     let key = keys_at + k * 8;
                     let frame = e.i16(key)?;
-                    if i32::from(frame) <= last { bail!("unordered camera keys {id}/{axis}"); }
+                    if i32::from(frame) <= last {
+                        bail!("unordered camera keys {id}/{axis}");
+                    }
                     last = i32::from(frame);
                     keys.push(json!([frame, half(key + 2)?, half(key + 4)?, half(key + 6)?]));
                 }
@@ -118,7 +474,9 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
             let at = 0x5703a0 + character * 12 + slot * 4;
             let motion = e.i16(at)? as u16;
             let camera = e.i16(at + 2)?;
-            if camera < -1 || camera >= cameras.len() as i16 { bail!("bad entrance camera {camera}"); }
+            if camera < -1 || camera >= cameras.len() as i16 {
+                bail!("bad entrance camera {camera}");
+            }
             poses.push(json!({"motion": motion, "camera": camera}));
         }
         intros.push(poses);
@@ -130,7 +488,9 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
             let at = 0x570490 + character * 40 + slot * 4;
             let motion = e.i16(at)? as u16;
             let camera = e.i16(at + 2)?;
-            if camera < -1 || camera >= cameras.len() as i16 { bail!("bad winner camera {camera}"); }
+            if camera < -1 || camera >= cameras.len() as i16 {
+                bail!("bad winner camera {camera}");
+            }
             poses.push(json!({"motion": motion, "camera": camera}));
         }
         winners.push(poses);
@@ -150,19 +510,189 @@ pub fn parse_facial_animation_evo(data: &[u8]) -> Result<Value> {
         let model = e.u32(0x56df70 + id * 72 + 0x44)? as usize;
         let table = e.u32(model + 0x88)? as usize;
         let table = if table == 0 { 0x55fd10 } else { table };
-        let nodes = (0..33).map(|i| {
-            let a = table + i * 40;
-            Ok(json!({"flags": e.u32(a)?, "translation": e.f32s(a + 8, 3)?}))
-        }).collect::<Result<Vec<_>>>()?;
-        let costumes = (0..2).map(|c| {
-            let table = e.u32(0x46c900 + (id * 2 + c) * 4)? as usize;
-            (0..31).map(|i| e.f32s(table + i * 64, 16)).collect::<Result<Vec<_>>>()
-        }).collect::<Result<Vec<_>>>()?;
+        let nodes = (0..33)
+            .map(|i| {
+                let a = table + i * 40;
+                Ok(json!({"flags": e.u32(a)?, "translation": e.f32s(a + 8, 3)?}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let costumes = (0..2)
+            .map(|c| {
+                let table = e.u32(0x46c900 + (id * 2 + c) * 4)? as usize;
+                (0..31).map(|i| e.f32s(table + i * 64, 16)).collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
         characters.push(json!({"nodes": nodes, "corrections": costumes}));
     }
     Ok(json!({"format": "vf4evo_facial_animation", "names": names, "characters": characters,
         "basis": e.f32s(0x46c9a0, 16)?,
         "source": {"boot": "SLUS_206.16", "pose": 0x2a3be0, "skin": 0x2b33f0}}))
+}
+
+/// New York's per-fighter search lights (`efc_nyc_light_init`, `rob_search_lightx2`).
+/// Values come from the retail initializer, not a replacement stage preset.
+pub fn parse_dynamic_lights_evo(data: &[u8]) -> Result<Value> {
+    let e = elf_of(data);
+    let constant = |at: usize, low: Option<usize>| -> Result<f32> {
+        let hi = e.u32(at)?;
+        if hi >> 26 != 15 {
+            bail!("expected lighting LUI at {at:#x}");
+        }
+        let mut bits = (hi & 0xffff) << 16;
+        if let Some(low) = low {
+            let op = e.u32(low)?;
+            if op >> 26 != 13 {
+                bail!("expected lighting ORI at {low:#x}");
+            }
+            bits |= op & 0xffff;
+        }
+        let v = f32::from_bits(bits);
+        if !v.is_finite() {
+            bail!("invalid light constant at {at:#x}");
+        }
+        Ok(v)
+    };
+    let height = constant(0x27fd0c, None)?;
+    Ok(json!({
+        "format": "vf4evo_dynamic_lights", "NYC": {
+            "positions": [[constant(0x27fd54, None)?, height, constant(0x27fd5c, None)?],
+                [constant(0x27fcfc, None)?, height, constant(0x27fd14, None)?]],
+            "color": [constant(0x27fc54, None)?, constant(0x27fc7c, Some(0x27fc84))?, constant(0x27fc8c, Some(0x27fc94))?],
+            "spread_degrees": constant(0x27da48, None)?,
+            "gain": constant(0x27dda0, None)?,
+            "back_color_limit": constant(0x27dd3c, None)?,
+            "beam_offset": constant(0x27e528, Some(0x27e52c))?,
+            "beam_length": e.f32(0x44f698)?,
+            "beam_file": "stages/effects/evoef_nyc.glb",
+            "beacon_position": [e.f32(0x5520f0)? - 0.1, e.f32(0x5520f4)?, e.f32(0x5520f8)? - 0.1],
+            "beacon_switch": constant(0x27f020, Some(0x27f028))?,
+            "fighter_beam_groups": [3, 4], "scenery_beam_groups": [74, 75],
+            "scenery_beam_positions": [[0.0, constant(0x27fe40, None)?, constant(0x27fe44, None)?],
+                [0.0, constant(0x27fe40, None)?, constant(0x27fe4c, None)?]]
+        }, "water": {
+            "size": e.u32(0x1e1274)? & 0xffff,
+            "origin": constant(0x1e1230, None)?,
+            "step": constant(0x1e1240, Some(0x1e1248))?,
+            "height": constant(0x1e1244, Some(0x1e1254))?,
+            "damping": constant(0x1e0890, Some(0x1e0898))?,
+            "courant": constant(0x1e0b48, None)?,
+            "impulse_radius": constant(0x1e0f80, Some(0x1e0f88))?,
+            "impulse_depth": constant(0x1e10cc, Some(0x1e10d8))?,
+            "contacts": (0..11).map(|i| {
+                let at = 0x5480f0 + i * 12;
+                let slot = e.i16(at)? as usize;
+                Ok(json!({"joint": e.cstr(e.u32(0x46fcb0 + slot * 4)? as usize, 64)?, "radius": e.f32(at + 4)?}))
+            }).collect::<Result<Vec<_>>>()?,
+            "source": {"init": 0x1e1220, "step": 0x1e0850, "impulse": 0x1e0f80}
+        }, "rome": parse_rome_thunder(&e)?, "programs": parse_light_programs(&e)?, "source": {"boot": "SLUS_206.16", "init": 0x27fc50, "fighter": 0x27d990, "dispatch": 0x27eed0}
+    }))
+}
+
+/// efc_thunder_ctrl/disp: variant sky, bolt placements and fading afterimages.
+fn parse_rome_thunder(e: &Elf<'_>) -> Result<Value> {
+    let mut destruction = Vec::new();
+    for i in 0..10 {
+        let at = 0x459190 + i * 0x50;
+        let mut sequences = Vec::new();
+        let list = e.u32(at + 4)? as usize;
+        for j in 0..128 {
+            let p = e.u32(list + j * 4)? as usize;
+            if p == 0 { break; }
+            let group = e.u32(p + 8)?;
+            let half_speed = [521, 511, 481, 430, 416, 395, 344, 273, 243, 203, 168, 138].contains(&group);
+            sequences.push(json!({"flags": e.u8(p)?, "start": e.i16(p + 2)?, "length": e.i16(p + 4)?,
+                "group": group, "half_speed": half_speed, "angles": e.i16s(p + 12, 3)?,
+                "scale": e.f32s(p + 20, 3)?, "position": e.f32s(p + 32, 3)?}));
+        }
+        anyhow::ensure!(sequences.len() < 128, "unterminated statue sequence");
+        destruction.push(json!({"duration": e.i16(at)?, "position": [e.f32(at + 12)?, e.f32(at + 16)?],
+            "mask": e.u32(at + 20)?, "intact": e.u32(at + 24)?, "broken": e.u32(at + 28)?, "sequences": sequences}));
+    }
+    let motions = (0..11).map(|i| {
+        let at = 0x44ff80 + i * 28;
+        Ok(json!({"motion": e.i16(at)? as i32 - 6592, "mask": e.u32(at + 8)?, "position": e.f32s(at + 12, 3)?,
+            "groups": terminated_groups(e, e.u32(at + 4)? as usize, 34)?}))
+    }).collect::<Result<Vec<_>>>()?;
+    let mut variants = Vec::new();
+    for i in 0..8 {
+        let at = 0x4532f0 + i * 16;
+        let channel = e.u8(at + 4)?;
+        anyhow::ensure!(channel < 4, "invalid Rome light channel");
+        let ptr = e.u32(at + 12)? as usize;
+        let count = if ptr == 0 { 0 } else { usize::from(e.u8(at + 5)?) };
+        anyhow::ensure!(count <= 4, "invalid Rome bolt count");
+        let bolts = (0..count).map(|i| {
+            let b = ptr + i * 36;
+            Ok(json!({"group": e.u32(b)?, "angles": e.i16s(b + 4, 3)?, "scale": e.f32s(b + 12, 3)?, "position": e.f32s(b + 24, 3)?}))
+        }).collect::<Result<Vec<_>>>()?;
+        variants.push(json!({"sky": e.u32(at)?, "channel": channel, "bolts": bolts}));
+    }
+    let mut afterimages = Vec::new();
+    for i in 0..512 {
+        let g = e.i32(0x459910 + i * 4)?;
+        if g == -1 { break; }
+        anyhow::ensure!((0..1024).contains(&g), "invalid Rome afterimage");
+        afterimages.push(g);
+    }
+    anyhow::ensure!(!afterimages.is_empty() && afterimages.len() < 512, "unterminated Rome afterimages");
+    Ok(json!({"base_sky": 671, "initial_variant": 4, "variants": variants, "afterimages": afterimages,
+        "statues": (0..10).map(|i| e.u32(0x459190 + i * 0x50 + 0x18)).collect::<Result<Vec<_>>>()?,
+        "destruction": destruction, "motions": motions,
+        "source": {"control": 0x28bea0, "draw": 0x28bca0, "variants": 0x4532f0, "afterimages": 0x459910}}))
+}
+
+/// The seven SI light tables consumed by efc_light_ctrl. Empty exported arrays
+/// live in BSS, not in the ELF's file image; do not read debug sections as data.
+fn parse_light_programs(e: &Elf<'_>) -> Result<Vec<Value>> {
+    let bss = |at| (0x736af0..=0x737028).contains(&at);
+    let half = |at| -> Result<f32> {
+        let h = e.i16(at)? as u16 as u32;
+        let v = if h == 0 { 0.0 } else { f32::from_bits((((h & 0x7fff) << 13) + 0x3800_0000) | ((h & 0x8000) << 16)) };
+        anyhow::ensure!(v.is_finite(), "invalid light key at {at:#x}");
+        Ok(v)
+    };
+    let mut programs = Vec::new();
+    for id in 0..7 {
+        let at = e.u32(0x43dda0 + id * 4)? as usize;
+        let timing = e.u32(at)? as usize;
+        let mut lights = Vec::new();
+        for (offset, width, kind) in [(8, 6, "infinite"), (20, 8, "point"), (32, 13, "spot")] {
+            let count_at = e.u32(at + offset)? as usize;
+            let count = if bss(count_at) { 0 } else { e.i16(count_at)? as u16 as usize };
+            anyhow::ensure!(count <= 16, "invalid light count");
+            let channels = e.u32(at + offset + 4)? as usize;
+            let defaults = e.u32(at + offset + 8)? as usize;
+            for light in 0..count {
+                let mut curves = Vec::new();
+                for axis in 0..width {
+                    let default = e.f32(defaults + (light * width + axis) * 4)?;
+                    anyhow::ensure!(default.is_finite(), "invalid light default");
+                    let curve = if bss(channels) { 0 } else { e.u32(channels + (light * width + axis) * 4)? as usize };
+                    let mut keys = Vec::new();
+                    if curve != 0 {
+                        let count = e.i16(curve)? as u16 as usize;
+                        anyhow::ensure!((1..=2048).contains(&count), "invalid light curve count");
+                        let ptr = e.u32(curve + 4)? as usize;
+                        let mut last = i32::MIN;
+                        for k in 0..count {
+                            let key = ptr + k * 8;
+                            let frame = e.i16(key)?;
+                            anyhow::ensure!(i32::from(frame) > last, "unordered light keys");
+                            last = i32::from(frame);
+                            keys.push(json!([frame, half(key + 2)?, half(key + 4)?, half(key + 6)?]));
+                        }
+                    }
+                    curves.push(json!({"default": default, "keys": keys}));
+                }
+                lights.push(json!({"kind": kind, "channels": curves}));
+            }
+        }
+        let start = e.f32(timing)?;
+        let end = e.f32(timing + 4)?;
+        anyhow::ensure!(start.is_finite() && end.is_finite() && end > start && end < 120.0, "invalid light timing");
+        programs.push(json!({"start": start, "end": end, "looping": e.u32(at + 4)? & 1 != 0, "lights": lights}));
+    }
+    Ok(programs)
 }
 
 fn elf_of(d: &[u8]) -> Elf<'_> {
@@ -236,7 +766,12 @@ fn bits(m: u32) -> Vec<u32> {
 /// Collision tables from the executable plus the stage collision files.
 /// `stage_files` holds `(file name, bytes)` of every `ST_<code>_COL.BIN`; `common_mothead`
 /// is the decoded COMMON MOTHEAD (`charlogic::parse_mothead`), used to name motion ids.
-pub fn parse_collision(elf: &[u8], stage_files: &[(String, Vec<u8>)], common_mothead: Option<&Value>, version: crate::version::Version) -> Result<Value> {
+pub fn parse_collision(
+    elf: &[u8],
+    stage_files: &[(String, Vec<u8>)],
+    common_mothead: Option<&Value>,
+    version: crate::version::Version,
+) -> Result<Value> {
     let e = elf_of(elf);
     let a = version.addrs();
     let gid_name: HashMap<u64, Value> = common_mothead
@@ -249,7 +784,8 @@ pub fn parse_collision(elf: &[u8], stage_files: &[(String, Vec<u8>)], common_mot
     };
 
     // names: 87 node/slot names, index = matrix slot in F+0x50
-    let node_names: Vec<String> = (0..a.joint_count).map(|i| e.cstr(e.u32(a.joint_names + 4 * i)? as usize, 256)).collect::<Result<_>>()?;
+    let node_names: Vec<String> =
+        (0..a.joint_count).map(|i| e.cstr(e.u32(a.joint_names + 4 * i)? as usize, 256)).collect::<Result<_>>()?;
 
     // per-character body spheres: 17 records of 0xe8 bytes, +0x10 weight, +0x38 sphere table
     let mut chars = vec![];
@@ -260,7 +796,10 @@ pub fn parse_collision(elf: &[u8], stage_files: &[(String, Vec<u8>)], common_mot
         for k in 0..26 {
             let v = e.f32s(tab + 20 * k, 4)?;
             let n = e.i32(tab + 20 * k + 16)?;
-            let node = usize::try_from(n).ok().and_then(|n| node_names.get(n)).ok_or_else(|| anyhow!("bad sphere slot {n}"))?;
+            let node = usize::try_from(n)
+                .ok()
+                .and_then(|n| node_names.get(n))
+                .ok_or_else(|| anyhow!("bad sphere slot {n}"))?;
             sph.push(json!({"i": k, "slot": n, "node": node, "offset": [rnd(v[0], 5), rnd(v[1], 5), rnd(v[2], 5)], "radius": rnd(v[3], 5)}));
         }
         chars.push(json!({"char_id": cid, "name": cname, "record_va": hex(rec), "sphere_table_va": hex(tab),
@@ -365,7 +904,8 @@ pub fn parse_collision(elf: &[u8], stage_files: &[(String, Vec<u8>)], common_mot
 /// One `ST_<code>_COL.BIN`: header of u32 words (+0x0c polygon offset, +0x10 grid offset,
 /// +0x30 polygon count), 0x3c-byte polygons with up to 5 vertex pointers.
 fn parse_col(b: &[u8]) -> Result<Value> {
-    let get = |o: usize, n: usize| -> Result<&[u8]> { b.get(o..o + n).ok_or_else(|| anyhow!("read past end at {o:#x}")) };
+    let get =
+        |o: usize, n: usize| -> Result<&[u8]> { b.get(o..o + n).ok_or_else(|| anyhow!("read past end at {o:#x}")) };
     let u32a = |o: usize| -> Result<u32> { Ok(u32::from_le_bytes(get(o, 4)?.try_into()?)) };
     let f32a = |o: usize| -> Result<f64> { Ok(f32::from_le_bytes(get(o, 4)?.try_into()?) as f64) };
     let (po, go, npoly) = (u32a(12)? as usize, u32a(16)? as usize, u32a(48)? as usize);
@@ -440,8 +980,11 @@ fn col_summary(c: &Value) -> Value {
     if !ring.is_empty() {
         let xs: Vec<f64> = ring.iter().flat_map(|p| p.verts.iter().map(|v| v[0])).collect();
         let zs: Vec<f64> = ring.iter().flat_map(|p| p.verts.iter().map(|v| v[2])).collect();
-        s.insert("ring_floor".into(), json!({"y": ring[0].verts.first().map(|v| v[1]), "x": [min(&xs), max(&xs)], "z": [min(&zs), max(&zs)],
-            "width_x": rnd(max(&xs) - min(&xs), 3), "width_z": rnd(max(&zs) - min(&zs), 3)}));
+        s.insert(
+            "ring_floor".into(),
+            json!({"y": ring[0].verts.first().map(|v| v[1]), "x": [min(&xs), max(&xs)], "z": [min(&zs), max(&zs)],
+            "width_x": rnd(max(&xs) - min(&xs), 3), "width_z": rnd(max(&zs) - min(&zs), 3)}),
+        );
     }
     let mut kind = "open";
     if !walls.is_empty() {
@@ -491,8 +1034,13 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
     let e = elf_of(elf);
     let syms = crate::charlogic::elf_symbols(elf)?;
     let at = |n: &str| sym_at(&syms, n);
-    let (info, keys, snd_name, se_add, adx) =
-        (at("stage_info")?, at("debug_stage_name")?, at("snd_name_tbl")?, at("se_ps2_add_list")?, at("adx_filename_5060")?);
+    let (info, keys, snd_name, se_add, adx) = (
+        at("stage_info")?,
+        at("debug_stage_name")?,
+        at("snd_name_tbl")?,
+        at("se_ps2_add_list")?,
+        at("adx_filename_5060")?,
+    );
     // a sound id -> sound_req_ps2's (a0, a1) (flag_sound 0x2cd5c0); a0 0x7ffe streams adx_filename_5060[2 a1] (+1: 50 Hz)
     let bgm = |id: i16| -> Result<Value> {
         if id < 0 {
@@ -505,7 +1053,9 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
         }
         let file = e.cstr(e.u32(adx + 8 * a1 as usize)? as usize, 64)?;
         let disc = format!("VF4STRMS/ADX/{}", file.rsplit('/').next().unwrap_or(&file).to_ascii_uppercase());
-        Ok(json!({"sound": id, "adx": a1, "file": file, "file_50hz": e.cstr(e.u32(adx + 8 * a1 as usize + 4)? as usize, 64)?, "disc": disc}))
+        Ok(
+            json!({"sound": id, "adx": a1, "file": file, "file_50hz": e.cstr(e.u32(adx + 8 * a1 as usize + 4)? as usize, 64)?, "disc": disc}),
+        )
     };
     let fn_name = |va: u32| syms.iter().find(|s| s.0 == va && s.1 > 0).map(|s| s.2.as_str());
     let mut stages = vec![];
@@ -529,7 +1079,12 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
             (Some(k), _) => json!(k),
         };
         let snd = e.u32(rec + 8)? as usize;
-        let se = |o: usize| -> Result<Value> { Ok(match e.i16(snd + o)? { -1 => Value::Null, v => json!(v) }) };
+        let se = |o: usize| -> Result<Value> {
+            Ok(match e.i16(snd + o)? {
+                -1 => Value::Null,
+                v => json!(v),
+            })
+        };
         // the effect table: {1, name, init, ctrl, disp, [dest]} records up to -1 (effps2_* the stage's own)
         let mut effects = vec![];
         let tbl = e.u32(rec + 0xc)? as usize;
@@ -543,6 +1098,31 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
             }
         }
         let c = e.f32s(rec + 0x28, 3)?;
+        // disp_stage_fence 0x291270..0x2913dc selects a separate
+        // camera-distance alpha-light pass. These groups may contain
+        // opaque posts as well as glass; texture alpha cannot identify them.
+        let fence_group = match i {
+            1 | 2 | 3 | 6 | 7 | 19 | 20 | 35 | 36 | 42 | 43 | 45 => Some(0),
+            8 | 34 => Some(1),
+            _ => None,
+        };
+        let free_training_fence_group = if i == 3 { Some(5) } else { fence_group };
+        // Mode-dependent geometry in disp_stage (jump table 0x557c80).
+        // Include the fence pass's group. None leaves stages with additional
+        // effect/reflection or runtime flag passes to their existing renderer.
+        let display_groups: Option<(&[u32], &[u32])> = match i {
+            1 => Some((&[0, 1], &[0, 1, 2])),       // 0x2917b0
+            2 => Some((&[0, 1, 2], &[0, 1, 2, 3])), // 0x291860
+            3 => Some((&[0, 1, 2], &[3, 4, 5])),    // 0x291960
+            6 => Some((&[0, 1, 3, 4], &[0, 3, 4, 5])), // water bottom (capture 3), surface drawn separately
+            5 | 38 => Some((&[0], &[0, 1])),        // 0x292188
+            16 => Some((&[1, 2], &[3])),            // 0x291d30
+            17 => Some((&[0, 1], &[2])),            // 0x2920b8
+            23 => Some((&[0, 1, 3], &[3, 4, 5])), // reflection receiver + mode groups, 0x291c40
+            21 => Some((&[0], &[2])),               // 0x2916c0
+            35 => Some((&[0, 1, 2], &[0, 2, 3])),   // 0x2918d8
+            _ => None,
+        };
         stages.push(json!({
             "index": i, "name": e.cstr(e.u32(rec)? as usize, 64)?, "code": code, "light": key, "record_va": hex(rec),
             "collision": if col.is_null() { Value::Null } else { json!(code) },
@@ -551,6 +1131,8 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
             "bgm": bgm(e.i16(snd + 2)?)?,
             "sound": {"bank": se(0)?, "ambient": se(4)?, "wall_hit": se(6)?, "wall_break": se(8)?},
             "effects": effects,
+            "fence_groups": {"normal": fence_group, "free_training": free_training_fence_group},
+            "display_groups": display_groups.map(|(normal, free)| json!({"normal": normal, "free_training": free})),
         }));
     }
     // select_stage_data_tbl: 8-byte entries {u8 flags, u8 stage, u8 ?, u8 the old version (0xff none), label}
@@ -577,7 +1159,8 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
 pub fn parse_arcade_evo(elf: &[u8], chars: &[&str]) -> Result<Value> {
     let e = elf_of(elf);
     let syms = crate::charlogic::elf_symbols(elf)?;
-    let (courses, ranks, info) = (sym_at(&syms, "cpu_mode_data_tbl")?, sym_at(&syms, "rank_diff_tbl")?, sym_at(&syms, "stage_info")?);
+    let (courses, ranks, info) =
+        (sym_at(&syms, "cpu_mode_data_tbl")?, sym_at(&syms, "rank_diff_tbl")?, sym_at(&syms, "stage_info")?);
     let stage = |s: u8| -> Result<String> { e.cstr(e.u32(e.u32(info + 16 * s as usize + 8)? as usize)? as usize, 64) };
     let mut out = vec![];
     for (c, menu) in ["AOI COURSE", "SARAH COURSE", "PAI COURSE", "LION COURSE"].iter().enumerate() {
@@ -588,7 +1171,9 @@ pub fn parse_arcade_evo(elf: &[u8], chars: &[&str]) -> Result<Value> {
             .collect::<Result<_>>()?;
         out.push(json!({"course": c, "menu": menu, "fights": fights}));
     }
-    let rank: Vec<Vec<i8>> = (0..5).map(|d| e.bytes(ranks + 16 * d, 16).map(|r| r.iter().map(|&x| x as i8).collect())).collect::<Result<_>>()?;
+    let rank: Vec<Vec<i8>> = (0..5)
+        .map(|d| e.bytes(ranks + 16 * d, 16).map(|r| r.iter().map(|&x| x as i8).collect()))
+        .collect::<Result<_>>()?;
     Ok(json!({
         "format": "vf4evo_arcade",
         "source": "SLUS_206.16 by symbol: cpu_mode_data_tbl, rank_diff_tbl; docs/modes_evo.md",
@@ -633,7 +1218,8 @@ pub fn parse_hud_evo(elf: &[u8]) -> Result<Value> {
     let judge: Vec<i32> = (0..5).map(|k| e.i32(at("judge_spr_tbl")? + 4 * k)).collect::<Result<_>>()?;
     // frest: training group 4's sprites {f32 x, y, w, h} in _TRA_FREE's texels, to the symbol's end
     let fr = syms.iter().find(|s| s.2 == "frest").ok_or_else(|| anyhow!("no symbol frest"))?;
-    let frest: Vec<Vec<f64>> = (0..fr.1 as usize / 16).map(|k| e.f32s(fr.0 as usize + 16 * k, 4)).collect::<Result<_>>()?;
+    let frest: Vec<Vec<f64>> =
+        (0..fr.1 as usize / 16).map(|k| e.f32s(fr.0 as usize + 16 * k, 4)).collect::<Result<_>>()?;
     Ok(json!({
         "format": "vf4evo_hud",
         "source": "SLUS_206.16: Console_InGame_Init 0x257430, inGameInitPrioGauge 0x256c40, Console_InGame_Update 0x255430, Console_InGame_DrawEnergy 0x254240, cns_win_mark_disp 0x21df80, Console_InGame_WinEffect 0x254eb0, Console_Message_Request 0x25fb80, console_round_disp 0x21f9e0, console_judge_disp 0x21f920, console_winner_disp 0x21f560; tables by symbol",
@@ -725,15 +1311,32 @@ pub fn parse_sounds_evo(elf: &[u8]) -> Result<Value> {
     let syms = crate::charlogic::elf_symbols(elf)?;
     let at = |n: &str| sym_at(&syms, n);
     let name_of = |va: usize| syms.iter().find(|s| s.0 as usize == va).map(|s| s.2.clone());
-    let (names, add, adx, files) = (at("snd_name_tbl")?, at("se_ps2_add_list")?, at("adx_filename_5060")?, at("sound_file")?);
+    let (names, add, adx, files) =
+        (at("snd_name_tbl")?, at("se_ps2_add_list")?, at("adx_filename_5060")?, at("sound_file")?);
     let ids: Vec<Value> = (0..0xc81).map(|i| Ok(json!(e.i16s(names + 16 * i + 0xc, 2)?))).collect::<Result<_>>()?;
     let n_add = (at("sound_file")? - add) / 4;
     let added: Vec<Value> = (0..n_add).map(|i| Ok(json!(e.i16s(add + 4 * i, 2)?))).collect::<Result<_>>()?;
     let cstr = |va: u32| -> Result<Value> { Ok(if va == 0 { Value::Null } else { json!(e.cstr(va as usize, 64)?) }) };
-    let streams: Vec<Value> = (0..0xdf).map(|i| Ok(json!([cstr(e.u32(adx + 8 * i)?)?, cstr(e.u32(adx + 8 * i + 4)?)?]))).collect::<Result<_>>()?;
+    let streams: Vec<Value> = (0..0xdf)
+        .map(|i| Ok(json!([cstr(e.u32(adx + 8 * i)?)?, cstr(e.u32(adx + 8 * i + 4)?)?])))
+        .collect::<Result<_>>()?;
     // (sound_file's 8-byte rows up to the next symbol)
     let n_files = syms.iter().map(|s| s.0 as usize).filter(|&a| a > files).min().map_or(0, |end| (end - files) / 8);
-    let banks: Vec<Value> = (0..n_files).map(|i| Ok(json!([cstr(e.u32(files + 8 * i)?)?, cstr(e.u32(files + 8 * i + 4)?)?]))).collect::<Result<_>>()?;
+    let banks: Vec<Value> = (0..n_files)
+        .map(|i| Ok(json!([cstr(e.u32(files + 8 * i)?)?, cstr(e.u32(files + 8 * i + 4)?)?])))
+        .collect::<Result<_>>()?;
+    let hit_table = at("efc_hit_sound_tbl")?;
+    let mut hit_effects = Vec::new();
+    for i in 0..18 {
+        let row = e.u32(hit_table + i * 4)? as usize;
+        if row == 0 {
+            break;
+        }
+        let ids: Vec<_> = e.i16s(row, 3)?.into_iter().take_while(|id| *id >= 0).collect();
+        anyhow::ensure!(ids.iter().all(|id| *id < 3201), "invalid Evolution hit sound id");
+        hit_effects.push(ids);
+    }
+    anyhow::ensure!(hit_effects.len() == 16, "unexpected Evolution hit sound table size");
     // char_data_tbl's 72-byte rows +0x40 -> {s16 voice bank, s16 SE bank (sound_file), voice 1P, 2P, sounds 1P, 2P}
     let rows = at("char_data_tbl")? + 0x40;
     let mut chars = vec![];
@@ -746,7 +1349,11 @@ pub fn parse_sounds_evo(elf: &[u8]) -> Result<Value> {
             let counts = e.bytes(va, 10)?;
             let mut o = serde_json::Map::new();
             o.insert("symbol".into(), json!(name_of(va)));
-            for (k, key) in ["attack", "throw", "win", "special", "damage", "lose", "victory", "fall", "enter", "continue"].iter().enumerate() {
+            for (k, key) in
+                ["attack", "throw", "win", "special", "damage", "lose", "victory", "fall", "enter", "continue"]
+                    .iter()
+                    .enumerate()
+            {
                 let list = e.u32(va + 12 + 4 * k)? as usize;
                 let n = counts.get(k).copied().unwrap_or(0) as usize;
                 o.insert((*key).into(), if list == 0 { json!([]) } else { json!(e.i16s(list, n)?) });
@@ -754,7 +1361,8 @@ pub fn parse_sounds_evo(elf: &[u8]) -> Result<Value> {
             Ok(Value::Object(o))
         };
         let sounds = |va: usize| -> Result<Value> { Ok(json!({"symbol": name_of(va), "ids": e.i16s(va, 24)?})) };
-        let (v1, v2, s1, s2) = (e.u32(r + 4)? as usize, e.u32(r + 8)? as usize, e.u32(r + 12)? as usize, e.u32(r + 16)? as usize);
+        let (v1, v2, s1, s2) =
+            (e.u32(r + 4)? as usize, e.u32(r + 8)? as usize, e.u32(r + 12)? as usize, e.u32(r + 16)? as usize);
         // (Dural: no voice bank, voice_dural is not that record)
         let voice = |va: usize| if banks.first() == Some(&-1) { Ok(Value::Null) } else { voices(va) };
         chars.push(json!({"character": c, "record": name_of(r), "voice_bank": banks.first(), "se_bank": banks.get(1),
@@ -780,6 +1388,7 @@ pub fn parse_sounds_evo(elf: &[u8]) -> Result<Value> {
         "added": added,
         "streams": streams,
         "characters": chars,
+        "hit_effects": hit_effects,
         "measured": {
             "source": "PCSX2 (vf4conv12 snd12.py: the IOP command word sch+0xc and the fighters' sound ring, an arcade fight and training)",
             "command": "0x01PPSSQQ plays port PP's set SS sequence QQ; 0x080000PP stops port PP (before a fighter's next voice)",
@@ -824,7 +1433,10 @@ pub fn parse_sounds_evo(elf: &[u8]) -> Result<Value> {
 pub fn parse_flow_evo(elf: &[u8]) -> Result<Value> {
     let e = elf_of(elf);
     let syms = crate::charlogic::elf_symbols(elf)?;
-    let f = syms.iter().find(|s| s.2 == "console_mainsel_all_callback_set").ok_or_else(|| anyhow!("no symbol console_mainsel_all_callback_set"))?;
+    let f = syms
+        .iter()
+        .find(|s| s.2 == "console_mainsel_all_callback_set")
+        .ok_or_else(|| anyhow!("no symbol console_mainsel_all_callback_set"))?;
     let name = |va: u32| syms.iter().find(|s| s.0 == va && s.1 > 0).map(|s| s.2.clone());
     // the registers a0..a3 as lui / addiu / move $zero set them; each `jal` takes them (its delay slot first)
     let mut regs = [0u32; 32];
@@ -912,8 +1524,17 @@ pub fn parse_physics(elf: &[u8], moves: &[(String, Value)], version: crate::vers
     });
 
     // turn rate table
-    const TURN_NAMES: [&str; 9] = ["idle", "unused?", "action(+0x20&2)", "guard", "mode4 (no back-face flip)",
-        "throw/special(+0x20&0x21000200)", "+0x2f&4", "action(+0x20&4) / +0x2f&8", "attack recovery"];
+    const TURN_NAMES: [&str; 9] = [
+        "idle",
+        "unused?",
+        "action(+0x20&2)",
+        "guard",
+        "mode4 (no back-face flip)",
+        "throw/special(+0x20&0x21000200)",
+        "+0x2f&4",
+        "action(+0x20&4) / +0x2f&8",
+        "attack recovery",
+    ];
     let turn: Vec<Value> = (0..9)
         .map(|i| {
             let v = e.i16(a.turn_rates + 2 * i)?;
@@ -978,7 +1599,8 @@ pub fn parse_physics(elf: &[u8], moves: &[(String, Value)], version: crate::vers
                     (0..s.len() / 2).map(|k| Ok(u8::from_str_radix(&s[2 * k..2 * k + 2], 16)?)).collect()
                 };
                 let f32r = |raw: &[u8], o: usize| -> Result<f64> {
-                    Ok(f32::from_le_bytes(raw.get(o..o + 4).ok_or_else(|| anyhow!("short setup record"))?.try_into()?) as f64)
+                    Ok(f32::from_le_bytes(raw.get(o..o + 4).ok_or_else(|| anyhow!("short setup record"))?.try_into()?)
+                        as f64)
                 };
                 let i16r = |raw: &[u8], o: usize| -> Result<i16> {
                     Ok(i16::from_le_bytes(raw.get(o..o + 2).ok_or_else(|| anyhow!("short setup record"))?.try_into()?))
@@ -988,13 +1610,16 @@ pub fn parse_physics(elf: &[u8], moves: &[(String, Value)], version: crate::vers
                     Some(5) => {
                         let raw = raw()?;
                         let a = i16r(&raw, 0)?;
-                        t5.push(json!({"bank": bank, "motion": name, "index": index, "angle": a, "angle_deg": ang(a as i64),
-                            "energy": rnd(f32r(&raw, 4)?, 7)}));
+                        t5.push(
+                            json!({"bank": bank, "motion": name, "index": index, "angle": a, "angle_deg": ang(a as i64),
+                            "energy": rnd(f32r(&raw, 4)?, 7)}),
+                        );
                     }
                     Some(20) => {
                         let raw = raw()?;
                         let a: Vec<i16> = (0..5).map(|k| i16r(&raw, 2 * k)).collect::<Result<_>>()?;
-                        let fl: Vec<f64> = (0..9).map(|k| Ok(rnd(f32r(&raw, 0xC + 4 * k)?, 6))).collect::<Result<_>>()?;
+                        let fl: Vec<f64> =
+                            (0..9).map(|k| Ok(rnd(f32r(&raw, 0xC + 4 * k)?, 6))).collect::<Result<_>>()?;
                         t20.push(json!({"bank": bank, "motion": name, "index": index,
                             "angles": a, "floats": fl, "note": "0x8000 / 0.0 = keep class 0 value"}));
                     }

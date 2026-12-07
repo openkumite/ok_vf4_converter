@@ -373,6 +373,9 @@ pub struct TexRef {
     pub color: [f32; 4],
     /// the material's ambient over its diffuse (`texid::Material::ambient_ratio`; 1 where there is no material)
     pub ambient: f32,
+    pub mapping_flags: u32,
+    pub specular: [f32; 3],
+    pub spec_power: f32,
 }
 
 /// Convert a parsed model to GLB. `textures` maps texture index -> PNG.
@@ -590,6 +593,13 @@ pub fn model_to_glb(model: &Model, name: &str, textures: &HashMap<u32, TexRef>) 
                         }
                     } else {
                         mj["pbrMetallicRoughness"]["baseColorFactor"] = json!([0.75, 0.75, 0.75, 1.0]);
+                    }
+                    if let Some(t) = key.filter(|t| textures[t].mapping_flags != 0) {
+                        mj["extras"]["mapping_flags"] = json!(textures[&t].mapping_flags);
+                    }
+                    if let Some(t) = key.filter(|t| material_lit && textures[t].specular.iter().any(|v| *v > 0.0)) {
+                        mj["extras"]["specular"] = json!(textures[&t].specular);
+                        mj["extras"]["spec_power"] = json!(textures[&t].spec_power);
                     }
                     b.materials.push(mj);
                     tex_mat.insert((key, p.blend, add, p.clamp, material_lit), b.materials.len() - 1);

@@ -10,7 +10,7 @@
 //!   0x01234567 (the terminator is `67452301 67452301`, possibly the last 8 bytes
 //!   of the file).
 //! * Record: `+0 u16 flags (4 or 0xffff), +2 s16 TEX entry index (-1 = untextured),
-//!   +4 u32 0, +8 RGBA diffuse (RGB 0xff = 1.0, alpha 0x80 = 1.0), +12 RGBA ambient, +16 RGB specular +
+//!   +4 u32 texture-generation flags, +8 RGBA diffuse (RGB 0xff = 1.0, alpha 0x80 = 1.0), +12 RGBA ambient, +16 RGB specular +
 //!   u8, +20 f32 specular power, +24..31 zero (runtime: TEX0 handle / swap info)`.
 //!
 //! The TEX entry index refers to the model's OWN bank: same stem, `.TEX_GZ` for a
@@ -37,6 +37,9 @@ const MAGIC_END: u32 = 0x0123_4567;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub flags: u16,
+    /// Original +4, relocated to +24 by bind_texture_mater_list3.
+    /// Bits 4/8 select generated hemisphere coordinates in cmd_prim_mater.
+    pub mapping_flags: u32,
     /// TEX entry index in the model's own bank, -1 = untextured (flat colour)
     pub tex: i16,
     pub diffuse: [u8; 4],
@@ -135,6 +138,7 @@ pub fn parse_materials(model: &[u8]) -> Result<Vec<Material>> {
         let c = |o: usize| [m[p + o], m[p + o + 1], m[p + o + 2], m[p + o + 3]];
         out.push(Material {
             flags: u16le(m, p),
+            mapping_flags: u32le(m, p + 4),
             tex: u16le(m, p + 2) as i16,
             diffuse: c(8),
             ambient: c(12),
