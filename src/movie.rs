@@ -109,6 +109,8 @@ pub fn convert(sfd: &[u8]) -> Result<Movie> {
                 p.height,
                 image::ExtendedColorType::Rgb8,
             )?;
+            // (thousands of them: no room to grow is kept)
+            j.shrink_to_fit();
             jpegs.push(j);
         }
         Ok(())
@@ -117,6 +119,7 @@ pub fn convert(sfd: &[u8]) -> Result<Movie> {
         encode(dec.decode(es.get(au).unwrap_or_default(), k as i64).unwrap_or_default())?;
     }
     encode(dec.flush())?;
+    drop(es);
     if jpegs.is_empty() {
         bail!("the movie has no pictures");
     }
