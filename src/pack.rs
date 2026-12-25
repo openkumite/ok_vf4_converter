@@ -150,6 +150,25 @@ fn rig_json(model: &crate::model::Model, fdir: &str) -> Value {
     json!({"skeleton": rig::skeleton_for_model(&format!("CH_{fdir}")), "joints": joints})
 }
 
+/// The stage's run-time textures (`stage_texture`): the frames, `stages/<code>_animation.json` and its entry in the
+/// stage's manifest record.
+fn put_animation(
+    put: &mut impl FnMut(&str, &[u8]) -> Result<()>,
+    game: &Game,
+    code: &str,
+    old: bool,
+    stage: &mut Value,
+) -> Result<()> {
+    let Some(animation) = crate::stage_texture::export(game, code, old)? else { return Ok(()) };
+    for (file, bytes) in animation.files {
+        put(&file, &bytes)?;
+    }
+    let file = format!("stages/{}{}_animation.json", code.to_lowercase(), if old { "_old" } else { "" });
+    put(&file, &serde_json::to_vec(&animation.table)?)?;
+    stage.as_object_mut().context("stage manifest record is not an object")?.insert("animation".into(), json!(file));
+    Ok(())
+}
+
 /// Converts the disc image (or folder) `disc` into the pack in `ctx.out`.
 pub fn convert(ctx: &Ctx, disc: &Path) -> Result<()> {
     // (vf4conv's modules index their data directly: a panic on a bad disc is an error)
@@ -286,18 +305,8 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
         let file = format!("stages/{}.glb", code.to_lowercase());
         put(&file, &gltf::model_to_glb(&model, name, &texs)?)?;
         let mut stage = json!({"code": code, "name": name, "file": file, "floor_y": floor_y});
-        if game.version == crate::version::Version::EvoUsa
-            && let Some(animation) = crate::stage_texture::export(&game, code)?
-        {
-            for (file, bytes) in animation.files {
-                put(&file, &bytes)?;
-            }
-            let file = format!("stages/{}_animation.json", code.to_lowercase());
-            put(&file, &serde_json::to_vec(&animation.table)?)?;
-            stage
-                .as_object_mut()
-                .context("stage manifest record is not an object")?
-                .insert("animation".into(), json!(file));
+        if game.version == crate::version::Version::EvoUsa {
+            put_animation(&mut put, &game, code, false, &mut stage)?;
         }
         stages.push(stage);
     }
@@ -322,12 +331,14 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
     // Evolution keeps VF4's stages whole (STAGE/PS2_<code>.MRG_GZ: model, bank, collision) for the VS select's old
     // versions (`select_old_stage`): stages.json's `<code>_OLD`
     if game.version == crate::version::Version::EvoUsa {
-        for &(code, name, _) in &fighters::ARENAS {
-            let Some((model, texs, _, floor_y, _)) = assemble::arena(&game, &banks, code, "PS2_") else { continue };
-            let code = format!("{code}_OLD");
+        for &(stem, name, _) in &fighters::ARENAS {
+            let Some((model, texs, _, floor_y, _)) = assemble::arena(&game, &banks, stem, "PS2_") else { continue };
+            let code = format!("{stem}_OLD");
             let file = format!("stages/{}.glb", code.to_lowercase());
             put(&file, &gltf::model_to_glb(&model, &format!("{name} (VF4)"), &texs)?)?;
-            stages.push(json!({"code": code, "name": format!("{name} (VF4)"), "file": file, "floor_y": floor_y}));
+            let mut stage = json!({"code": code, "name": format!("{name} (VF4)"), "file": file, "floor_y": floor_y});
+            put_animation(&mut put, &game, stem, true, &mut stage)?;
+            stages.push(stage);
         }
     }
 

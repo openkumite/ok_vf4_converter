@@ -25,6 +25,13 @@ fn evolution_dynamic_lights_retain_search_light_parameters() {
     assert!((data["NYC"]["beacon_position"][0].as_f64().unwrap() - 5.9).abs() < 0.00001);
     assert_eq!(data["NYC"]["color"][1].as_f64().unwrap() as f32, 1.1);
     assert_eq!(data["NYC"]["color"][2].as_f64().unwrap() as f32, 1.4);
+    // the Great Wall's flags: 40 in a fight, VF4's stage all 50, the first pair beside the steps
+    for (stage, count) in [("BAN", 40), ("BAN_OLD", 50)] {
+        let wall = &data["great_wall"][stage];
+        assert_eq!((wall["count"].as_u64(), wall["flags"].as_array().unwrap().len()), (Some(count), 50));
+        assert_eq!(wall["flags"][1]["yaw"], -208);
+        assert_eq!(wall["flags"][1]["position"][0], -4.5);
+    }
     assert!(ok_vf4_converter::fightdata::parse_dynamic_lights_evo(&elf[..1024]).is_err());
 }
 

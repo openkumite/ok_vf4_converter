@@ -584,8 +584,17 @@ pub fn parse_dynamic_lights_evo(data: &[u8]) -> Result<Value> {
                 Ok(json!({"joint": e.cstr(e.u32(0x46fcb0 + slot * 4)? as usize, 64)?, "radius": e.f32(at + 4)?}))
             }).collect::<Result<Vec<_>>>()?,
             "source": {"init": 0x1e1220, "step": 0x1e0850, "impulse": 0x1e0f80}
-        }, "rome": parse_rome_thunder(&e)?, "programs": parse_light_programs(&e)?, "source": {"boot": "SLUS_206.16", "init": 0x27fc50, "fighter": 0x27d990, "dispatch": 0x27eed0}
+        }, "great_wall": parse_great_wall_flags(&e)?, "rome": parse_rome_thunder(&e)?, "programs": parse_light_programs(&e)?, "source": {"boot": "SLUS_206.16", "init": 0x27fc50, "fighter": 0x27d990, "dispatch": 0x27eed0}
     }))
+}
+
+/// efc_ban_flag_init/disp 0x275450: where the Great Wall's flags stand (EVOEF_BAN's 64 waving shapes), VF4's stage
+/// from a list of its own; fights show the first `count`, Free Training all 50.
+fn parse_great_wall_flags(e: &Elf<'_>) -> Result<Value> {
+    let flags = |at: usize| {
+        (0..50).map(|i| at + i * 20).map(|p| Ok(json!({"yaw": e.i16(p)?, "scale": e.f32(p + 4)?, "position": e.f32s(p + 8, 3)?}))).collect::<Result<Vec<_>>>()
+    };
+    Ok(json!({"BAN": {"count": 40, "flags": flags(0x44cc60)?}, "BAN_OLD": {"count": 50, "flags": flags(0x44d050)?}}))
 }
 
 /// efc_thunder_ctrl/disp: variant sky, bolt placements and fading afterimages.
