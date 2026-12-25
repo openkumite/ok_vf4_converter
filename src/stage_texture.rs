@@ -1,4 +1,5 @@
-//! Named stage texture replacement (Evolution TTB, effps2_ctrl_trans_texture 0x26d1d0).
+//! Named stage texture replacement: frames (TTB, effps2_ctrl_trans_texture 0x26d1d0) and sliding alpha (STB,
+//! effps2_disp_slide_texture 0x26cca0). The bank holds only a placeholder picture under those names.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -88,26 +89,92 @@ pub fn parse(d: &[u8]) -> Result<Vec<Sequence>> {
     Ok(out)
 }
 
+/// STB: each tick the game slides `tile` under the fixed `mask` and writes `mask * tile >> 9` (0x80 = opaque) as the
+/// picture's alpha. The slides of one period are the frames, one per texel of the faster axis.
+pub fn parse_slides(d: &[u8]) -> Result<Vec<Sequence>> {
+    if !d.starts_with(b"STB\0") || u32_at(d, 4)? != 0x100 {
+        bail!("not an STB sliding texture");
+    }
+    let count = u32_at(d, 8)? as usize;
+    if count > 1024 {
+        bail!("too many sliding textures");
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = |k: usize| Ok::<_, anyhow::Error>(u32_at(d, 16 + i * 32 + k * 4)? as usize);
+        let info = at(0)?;
+        let size = match u32_at(d, info)? {
+            0 => 128usize,
+            1 => 64,
+            2 => 32,
+            n => bail!("unknown sliding texture size {n}"),
+        };
+        let speed = |p: usize| Ok::<_, anyhow::Error>(f64::from(f32::from_bits(u32_at(d, info + p)?)));
+        let (u, v) = (speed(0x10)?, speed(0x20)?);
+        let fast = u.abs().max(v.abs());
+        if !fast.is_finite() || fast > 1.0 {
+            bail!("invalid texture slide");
+        }
+        let name = name_at(d, info + 0x30, info + 0x50)?;
+        let grey = |p: usize| d.get(p..p + size * size).context("sliding texture outside STB");
+        let (tile, mask) = (grey(at(1)?)?, grey(at(2)?)?);
+        let (image, _) = crate::misc_data::decode_raw_image(d.get(at(3)?..).context("sliding picture outside STB")?)?;
+        if (image.w as usize, image.h as usize) != (size, size) {
+            bail!("sliding picture and mask differ in size");
+        }
+        let (du, dv) = if fast == 0.0 { (0.0, 0.0) } else { (u / fast, v / fast) };
+        let whole = |x: f64| (x / size as f64 - (x / size as f64).round()).abs() < 1e-4;
+        let period = (1..=4096)
+            .find(|&n| whole(du * n as f64) && whole(dv * n as f64))
+            .context("texture slide never repeats")?;
+        let offset = |x: f64| (x + x.signum() * 1e-4).trunc().rem_euclid(size as f64) as usize;
+        let frames = (0..period)
+            .map(|n| {
+                let (x0, y0) = (offset(du * n as f64), offset(dv * n as f64));
+                let mut frame = image.clone();
+                for (i, (pixel, &m)) in frame.rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask).enumerate() {
+                    let texel = (i / size + y0) % size * size + (i % size + x0) % size;
+                    let t = tile.get(texel).copied().unwrap_or_default();
+                    if let Some(alpha) = pixel.last_mut() {
+                        *alpha = ((u32::from(m) * u32::from(t)) >> 9) as u8 * 2;
+                    }
+                }
+                frame
+            })
+            .collect();
+        out.push(Sequence { name, speed: fast as f32, frames });
+    }
+    Ok(out)
+}
+
 pub struct Export {
     pub table: Value,
     pub files: Vec<(String, Vec<u8>)>,
 }
 
-/// Bind TTB names to stage material IDs, preserving the IDs in the stage GLB.
-pub fn export(game: &crate::disc::Game, code: &str) -> Result<Option<Export>> {
-    let ttb = format!("VF4FILES/STAGE/EVOST_{code}.TTB");
-    let Some(file) = game.files.iter().find(|f| f.path == ttb) else { return Ok(None) };
-    let sequences = parse(&game.read(file)?).with_context(|| ttb.clone())?;
+/// Bind the names to stage material IDs, preserving the IDs in the stage GLB. `old`: Virtua Fighter 4's version of
+/// the stage, the pack's `<code>_OLD`.
+pub fn export(game: &crate::disc::Game, code: &str, old: bool) -> Result<Option<Export>> {
+    let (table, model) = if old { ("ST_", "PS2_") } else { ("EVOST_", "EVOPS2_ST_") };
+    let find = |path: String| game.files.iter().find(|f| f.path == path);
+    let source = format!("VF4FILES/STAGE/{table}{code}");
+    let mut sequences = Vec::new();
+    if let Some(file) = find(format!("{source}.TTB")) {
+        sequences.extend(parse(&game.read(file)?).with_context(|| format!("{source}.TTB"))?);
+    }
+    if let Some(file) = find(format!("{source}.STB")) {
+        sequences.extend(parse_slides(&game.read(file)?).with_context(|| format!("{source}.STB"))?);
+    }
     if sequences.is_empty() {
         return Ok(None);
     }
     let read = |suffix: &str| -> Result<Vec<u8>> {
-        let path = format!("VF4FILES/STAGE/EVOPS2_ST_{code}.{suffix}");
-        let file = game.files.iter().find(|f| f.path == path).with_context(|| format!("missing {path}"))?;
-        game.read(file)
+        let path = format!("VF4FILES/STAGE/{model}{code}.{suffix}");
+        game.read(find(path.clone()).with_context(|| format!("missing {path}"))?)
     };
     let names = bank_names(&read("TEX")?)?;
     let materials = crate::texid::parse_materials(&read("PLY")?)?;
+    let folder = format!("{}{}", code.to_lowercase(), if old { "_old" } else { "" });
     let mut tracks = Vec::new();
     let mut files = Vec::new();
     for (i, seq) in sequences.into_iter().enumerate() {
@@ -117,24 +184,63 @@ pub fn export(game: &crate::disc::Game, code: &str) -> Result<Option<Export>> {
             .enumerate()
             .filter_map(|(i, m)| (m.tex >= 0 && Some(m.tex as usize) == tex).then_some(i))
             .collect();
+        // A name in the effects' own bank (DUR's fog) has no stage material to bind.
+        if ids.is_empty() {
+            continue;
+        }
         let mut frames = Vec::new();
         for (f, image) in seq.frames.into_iter().enumerate() {
-            let path = format!("stages/animated/{}/{i}/{f:03}.png", code.to_lowercase());
+            let path = format!("stages/animated/{folder}/{i}/{f:03}.png");
             files.push((path.clone(), image.to_png()?));
             frames.push(path);
         }
         tracks.push(json!({"name": seq.name, "speed": seq.speed, "materials": ids, "frames": frames}));
     }
-    Ok(Some(Export { table: json!({"format": "vf4evo_stage_textures", "source": ttb, "tracks": tracks}), files }))
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Export { table: json!({"format": "vf4evo_stage_textures", "source": source, "tracks": tracks}), files }))
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     #[test]
     fn malformed_tables_fail() {
         for d in [&[][..], &b"TTB\0\0\x01\0\0"[..], &b"TEX2\xff\xff\xff\xff"[..]] {
             assert!(super::parse(d).is_err());
             assert!(super::bank_names(d).is_err());
+            assert!(super::parse_slides(d).is_err());
         }
+    }
+
+    #[test]
+    fn a_slide_moves_the_tile_under_the_mask() {
+        const N: usize = 32;
+        let mut d = vec![0u8; 0x80];
+        d[..12].copy_from_slice(b"STB\0\0\x01\0\0\x01\0\0\0");
+        let image = 0x80 + 2 * N * N;
+        for (k, v) in [0x30, 0x80, 0x80 + N * N, image].into_iter().enumerate() {
+            d[16 + k * 4..20 + k * 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        d[0x30] = 2; // 32 x 32
+        d[0x40..0x44].copy_from_slice(&0.5f32.to_le_bytes());
+        d[0x60..0x64].copy_from_slice(b"fog\0");
+        let mut tile = vec![0u8; N * N];
+        tile[3] = 200; // one bright texel at x 3, y 0
+        d.extend(tile);
+        d.extend(vec![255u8; N * N]);
+        d.extend([0, 0, 0, 0, 3, 0, 0, 0, 32, 0, 32, 0, 32, 0, 32, 0]);
+        d.extend([10, 20, 30, 255].repeat(N * N));
+
+        let tracks = super::parse_slides(&d).unwrap();
+        assert_eq!((tracks[0].name.as_str(), tracks[0].speed, tracks[0].frames.len()), ("fog", 0.5, N));
+        let pixel = |frame: usize, x: usize| tracks[0].frames[frame].rgba[x * 4..x * 4 + 4].to_vec();
+        assert_eq!(pixel(0, 3), [10, 20, 30, 198]);
+        assert_eq!((pixel(0, 2)[3], pixel(1, 2)[3], pixel(1, 3)[3], pixel(4, 31)[3]), (0, 198, 0, 198));
+
+        // up at a slower rate too: (0.5, -0.2) repeats after 160 half steps
+        d[0x50..0x54].copy_from_slice(&(-0.2f32).to_le_bytes());
+        assert_eq!(super::parse_slides(&d).unwrap()[0].frames.len(), 160);
     }
 }

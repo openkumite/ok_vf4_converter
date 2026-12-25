@@ -38,7 +38,7 @@ fn evolution_stage_texture_sequences_resolve_and_decode() {
     let (arenas, _) = ok_vf4_converter::fighters::arenas(game.version);
     let mut training_checked = false;
     for &(code, _, _) in arenas {
-        let Some(animation) = ok_vf4_converter::stage_texture::export(&game, code).unwrap() else { continue };
+        let Some(animation) = ok_vf4_converter::stage_texture::export(&game, code, false).unwrap() else { continue };
         if code == "TRA1" {
             let tracks = animation.table["tracks"].as_array().unwrap();
             assert_eq!(tracks.len(), 4);
@@ -52,6 +52,29 @@ fn evolution_stage_texture_sequences_resolve_and_decode() {
         }
     }
     assert!(training_checked);
+}
+
+/// The placeholder pictures of the mist (BAN), fog and light (VF4's stages) get their sliding frames.
+#[test]
+fn sliding_stage_textures_replace_their_placeholders() {
+    let Some(path) = std::env::var_os("T_VF4EVO") else {
+        eprintln!("skipped: T_VF4EVO is unset");
+        return;
+    };
+    let game = ok_vf4_converter::disc::Game::open(std::path::Path::new(&path)).unwrap();
+    for (code, old, name, speed, frames) in [
+        ("BAN", false, "efban_dust_dmy", 0.25, 64),
+        ("CAV", true, "cav_spot_dummy", 0.5, 32),
+        ("DJO", true, "djo_light_damy", 0.0, 1),
+        ("ROM", true, "rom_fog_damy", 0.5, 160),
+        ("YAM", true, "efyam_moya32", 0.5, 32),
+    ] {
+        let animation = ok_vf4_converter::stage_texture::export(&game, code, old).unwrap().unwrap();
+        let track = animation.table["tracks"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(track["speed"].as_f64().unwrap(), speed, "{code}");
+        assert_eq!(track["frames"].as_array().unwrap().len(), frames, "{code}");
+        assert!(!track["materials"].as_array().unwrap().is_empty(), "{code}");
+    }
 }
 
 /// GS dump 20261206000702, TRA1: PSMT4 CLUT block 12412 holds alpha
