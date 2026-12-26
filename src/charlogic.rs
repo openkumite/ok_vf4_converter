@@ -454,6 +454,14 @@ fn timeline_layout(t: u32, evo: bool) -> Layout {
         (19, true) => ("drink", 4, &[("amount", 2, I8)]),
         (20, true) => ("drink_loss", 4, &[("condition", 2, U8), ("amount", 3, I8)]),
         (21, true) => ("opponent_drink_loss", 4, &[("condition", 2, U8), ("amount", 3, I8)]),
+        // pp_set_emy_dc / pp_add_emy_dc (0x1fd480 / 0x1fd420): the opponent's stun, when the attack's result has a bit of
+        // `mask` (0: always)
+        (31, true) => ("opponent_stun", 8, &[("stun", 2, I16), ("mask", 4, X32)]),
+        (32, true) => ("opponent_stun_add", 8, &[("stun", 2, I16), ("mask", 4, X32)]),
+        // pp_effect_set (0x1fd260): a spark and a flash of light at a node
+        (33, true) => ("effect", 8, &[("effect", 2, I16), ("node", 4, I16), ("light", 6, I16)]),
+        // pp_coliball (0x1fcdb0): other spheres hit for a while
+        (44, true) => ("hit_spheres", 12, &[("end_frame", 2, I16), ("spheres", 4, X32), ("radius", 8, F32)]),
         (t, _) => match t {
             0 => ("random_branch", 8, &[("modulus", 2, I8), ("threshold", 3, I8), ("motion", 4, Motion32)]),
             1 => ("sound", 4, &[("sound_id", 2, I16)]),
@@ -2135,6 +2143,28 @@ mod tests {
         assert!(parse_mothead_evo(&data[..49], &["CLINCH".into()], 1, &GlobalMotionNames::new()).is_err());
         assert_eq!(pad_notation(0x800), "2");
         assert_eq!(pad_notation(0x400), "8");
+    }
+
+    #[test]
+    fn evolution_reads_the_opponents_stun_and_what_follows_it() {
+        let mut words = vec![0u32; 18];
+        words[0] = 8;
+        words[1] = u32::MAX;
+        words[2] = 1;
+        words[5] = 28;
+        words[7] = 48;
+        words[8] = 31;
+        // frame 12: 20 frames more when the result has bit 0x40; then the effect 5 at node 9 without a light
+        (words[12], words[13]) = (12 | (20 << 16), 0x40);
+        let parsed = parse_mothead_evo(&le(&words), &["STUN".into()], 4251, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["timeline"][0];
+        assert_eq!((&event["kind"], &event["frame"], &event["stun"]), (&json!("opponent_stun"), &json!(12), &json!(20)));
+        assert!(event["mask"].to_string().contains("40"), "{event}");
+        words[8] = 33;
+        (words[12], words[13]) = (12 | (5 << 16), 9);
+        let parsed = parse_mothead_evo(&le(&words), &["SPARK".into()], 4251, &GlobalMotionNames::new()).unwrap();
+        let event = &parsed["motions"][0]["timeline"][0];
+        assert_eq!((&event["kind"], &event["effect"], &event["node"]), (&json!("effect"), &json!(5), &json!(9)));
     }
 
     #[test]
