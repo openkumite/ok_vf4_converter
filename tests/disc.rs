@@ -442,6 +442,12 @@ fn evolution_disc() {
         (&serde_json::json!([6, 7, 8, 31]), &serde_json::json!([26, 27, 28, 39]))
     );
     assert_eq!(st[13]["flights"], serde_json::json!([16, 16, 16, 16]));
+    // the running game's fog in NOH; none in GDN
+    assert_eq!(
+        st[21]["fog"],
+        serde_json::json!({"colour": [1.0, 0.87451, 0.6902], "start": -80.0, "end": 160.0, "density": 0.25})
+    );
+    assert!(st[17]["fog"].is_null());
     // disp_stage_fence: TRA1's glass/posts share the alpha-light pass;
     // TRA2 selects group 1. SUI uses group 5 only in Free Training.
     assert_eq!(st[7]["fence_groups"], serde_json::json!({"normal": 0, "free_training": 0}));
