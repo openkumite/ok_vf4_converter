@@ -12,6 +12,10 @@ old (VF4) versions 33..46). The record (`stage_tbl_<code>`, 0x50 bytes): +0 name
 stages.json `light`; `code` is that name without `SN_` (VF0n -> VF1_0n), the key of collision.json's
 `stage_collision` (the old versions' from PS2_<code>.MRG's ST_<code>_COL.BIN, as `<code>_OLD`).
 
+stages.json `fog`: the record's +0x14 (`stage_fog_<code>`: u16 on, r, g, b, f32 start, end, density; `null` when off),
+which `stage_fog_init` 0x290240 takes. STAGE_LIGHT.DEF's `STAGE_FOG` rows are VF4's: only the old versions agree with
+them, and the running game never applies them.
+
 ## Ring kinds (from the collision, collision.md 4) [V]
 | kind | stages | |
 |---|---|---|

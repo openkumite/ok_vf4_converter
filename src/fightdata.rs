@@ -1153,8 +1153,16 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
             row if row >= 0 => (0..4).map(|k| e.u8(0x43bd80 + row as usize * 32 + k * 8)).collect::<Result<Vec<_>>>()?,
             _ => vec![16; 4],
         };
+        // stage_fog_init 0x290240: {u16 on, r, g, b, f32 start, end, density}
+        let fog = match e.u32(rec + 0x14)? as usize {
+            f if f != 0 && e.i16(f)? != 0 => {
+                let colour = (1..4).map(|k| Ok(json!(rnd(f64::from(e.i16(f + 2 * k)?) / 255.0, 5)))).collect::<Result<Vec<_>>>()?;
+                json!({"colour": colour, "start": rnd(e.f32(f + 8)?, 5), "end": rnd(e.f32(f + 12)?, 5), "density": rnd(e.f32(f + 16)?, 5)})
+            }
+            _ => Value::Null,
+        };
         stages.push(json!({
-            "index": i, "flights": flights, "name": e.cstr(e.u32(rec)? as usize, 64)?, "code": code, "light": key, "record_va": hex(rec),
+            "index": i, "flights": flights, "fog": fog, "name": e.cstr(e.u32(rec)? as usize, 64)?, "code": code, "light": key, "record_va": hex(rec),
             "collision": if col.is_null() { Value::Null } else { json!(code) },
             "ring": {"kind": kind, "open_corners": enabled > 0 && walls["count"].as_u64().is_some_and(|n| n > enabled),
                 "centre": [rnd(c[0], 5), rnd(c[1], 5), rnd(c[2], 5)], "ringout_table": hex(e.u32(rec + 0x24)?)},
