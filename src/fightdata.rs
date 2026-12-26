@@ -414,6 +414,12 @@ pub fn parse_throws_evo(data: &[u8]) -> Result<Value> {
             "selection": 0x1f9100, "eligibility": 0x20d8f0}}))
 }
 
+/// change_pose_camera's pose cameras, in the order of their replacements at 0x43acc0.
+const OLD_ARENA_CAMERAS: [usize; 37] = [
+    0xc2, 0xc4, 0xc8, 0xca, 0xcb, 0xcc, 0xf6, 0xcd, 0xce, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd8, 0xd9, 0xdb, 0xdc, 0xdd, 0xdf,
+    0xe0, 0xe2, 0xe3, 0xe4, 0xf7, 0x102, 0x105, 0x106, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xee, 0xef, 0xf2,
+];
+
 /// Evolution's authored winner cameras. Eight Hermite channels are eye XYZ,
 /// target XYZ, roll and FOV. Keys store frame, incoming/outgoing tangent and
 /// value; calc_curve_value16_camera (0x2a9580) evaluates time in seconds.
@@ -427,10 +433,7 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
         }
         Ok(v)
     };
-    let mut cameras = Vec::new();
-    // pose_sicam_tbl ends at CAMERA_CAS_01_frame (0x4217b0).
-    for id in 0..490 {
-        let at = e.u32(if id < 288 { 0x421330 + id * 4 } else { 0x3f9c40 + (id - 288) * 4 })? as usize;
+    let track = |id: usize, at: usize| -> Result<Value> {
         let channels = e.u32(at)? as usize;
         let defaults = e.u32(at + 4)? as usize;
         let timing = e.u32(at + 8)? as usize;
@@ -453,7 +456,8 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
                 for k in 0..count {
                     let key = keys_at + k * 8;
                     let frame = e.i16(key)?;
-                    if i32::from(frame) <= last {
+                    // (two keys on one frame: a cut)
+                    if i32::from(frame) < last {
                         bail!("unordered camera keys {id}/{axis}");
                     }
                     last = i32::from(frame);
@@ -462,9 +466,21 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
             }
             curves.push(json!({"default": half(defaults + axis * 2)?, "keys": keys}));
         }
-        cameras.push(json!({"start": start, "end": end, "flags": e.u32(at + 12)?, "channels": curves}));
+        Ok(json!({"start": start, "end": end, "flags": e.u32(at + 12)?, "channels": curves}))
+    };
+    let table = |base: usize, count: usize| -> Result<Vec<Value>> {
+        (0..count).map(|id| track(id, e.u32(base + id * 4)? as usize)).collect()
+    };
+    // pose_sicam_tbl ends at CAMERA_CAS_01_frame (0x4217b0).
+    let cameras = table(0x421330, 288)?;
+    let throws = table(0x3f9c40, 202)?;
+    // stage_sicam_tbl: the flights over the arena before a fight (stages.json `flights`).
+    let flights = table(0x435b40, 115)?;
+    // change_pose_camera 0x215260: the VF4 arenas (stage 33 on) film these poses with cameras of their own.
+    let mut old_cameras = serde_json::Map::new();
+    for (i, id) in OLD_ARENA_CAMERAS.into_iter().enumerate() {
+        old_cameras.insert(id.to_string(), track(id, 0x43acc0 + i * 16)?);
     }
-    let throws = cameras.split_off(288);
     // Entrance pairs immediately precede the winner table: three motion/camera
     // alternatives per character (SLUS_206.16 0x5703a0, 12 bytes per fighter).
     let mut intros = Vec::new();
@@ -495,8 +511,8 @@ pub fn parse_cameras_evo(data: &[u8]) -> Result<Value> {
         }
         winners.push(poses);
     }
-    Ok(json!({"format": "vf4evo_cameras", "cameras": cameras, "throws": throws, "winners": winners, "intros": intros,
-        "source": {"boot": "SLUS_206.16", "curves": 0x421330, "throw_curves": 0x3f9c40, "winners": 0x570490, "intros": 0x5703a0,
+    Ok(json!({"format": "vf4evo_cameras", "cameras": cameras, "throws": throws, "winners": winners, "intros": intros, "flights": flights, "old_cameras": old_cameras,
+        "source": {"boot": "SLUS_206.16", "curves": 0x421330, "throw_curves": 0x3f9c40, "winners": 0x570490, "intros": 0x5703a0, "flights": 0x435b40, "old_cameras": 0x215260,
             "evaluate": 0x2a9580, "transform": 0x214fa8}}))
 }
 
@@ -1132,8 +1148,13 @@ pub fn parse_stages_evo(elf: &[u8], collision: &Value) -> Result<Value> {
             35 => Some((&[0, 1, 2], &[0, 2, 3])),   // 0x2918d8
             _ => None,
         };
+        // game_stage_disp_init 0x222590: the record's row of stg_cam_tbl, four flights (none: the seventeenth)
+        let flights = match e.u8(rec + 0x38)? as i8 {
+            row if row >= 0 => (0..4).map(|k| e.u8(0x43bd80 + row as usize * 32 + k * 8)).collect::<Result<Vec<_>>>()?,
+            _ => vec![16; 4],
+        };
         stages.push(json!({
-            "index": i, "name": e.cstr(e.u32(rec)? as usize, 64)?, "code": code, "light": key, "record_va": hex(rec),
+            "index": i, "flights": flights, "name": e.cstr(e.u32(rec)? as usize, 64)?, "code": code, "light": key, "record_va": hex(rec),
             "collision": if col.is_null() { Value::Null } else { json!(code) },
             "ring": {"kind": kind, "open_corners": enabled > 0 && walls["count"].as_u64().is_some_and(|n| n > enabled),
                 "centre": [rnd(c[0], 5), rnd(c[1], 5), rnd(c[2], 5)], "ringout_table": hex(e.u32(rec + 0x24)?)},

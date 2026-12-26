@@ -436,6 +436,12 @@ fn evolution_disc() {
         "NYC": {"summary": {"kind": "walled", "walls": {"count": 24, "enabled": 16, "top_y": 5.8, "bottom_y": 4.0}}}}});
     let s = ok_vf4_converter::fightdata::parse_stages_evo(&elf, &col).unwrap();
     let st = &s["stages"];
+    // four flights over each arena, by the record's row of stg_cam_tbl
+    assert_eq!(
+        (&st[0]["flights"], &st[22]["flights"]),
+        (&serde_json::json!([6, 7, 8, 31]), &serde_json::json!([26, 27, 28, 39]))
+    );
+    assert_eq!(st[13]["flights"], serde_json::json!([16, 16, 16, 16]));
     // disp_stage_fence: TRA1's glass/posts share the alpha-light pass;
     // TRA2 selects group 1. SUI uses group 5 only in Free Training.
     assert_eq!(st[7]["fence_groups"], serde_json::json!({"normal": 0, "free_training": 0}));

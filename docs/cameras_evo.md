@@ -18,8 +18,16 @@ the previous elapsed time plus track start before incrementing elapsed.
 Export: gameplay/cameras.json. The engine performs high-level interpolation;
 no guest instructions execute. Disc-backed tests cover table identities,
 key ordering and truncated input. Live camera-work comparison lives in
-OpenKumite tests/evo_ps2_winner_camera.json. Stage-specific alternate tracks
-selected by change_pose_camera remain a follow-up.
+OpenKumite tests/evo_ps2_winner_camera.json. The VF4 arenas (stage 33 on)
+film 37 of the poses with tracks of their own, chosen by change_pose_camera
+(0x215260): `old_cameras`, by the number of the track they replace.
+
+`flights` are the 115 tracks of `stage_sicam_tbl` (0x435b40), in the world's
+frame: the camera over the empty arena before a fight (game_stage_disp
+0x22c110, 240 frames). Each stage has four, one picked at random
+(game_stage_disp_init 0x222590): stages.json `flights`, from the row of
+`stg_cam_tbl` (0x43bd80) that the stage's record names at +0x38. Two keys on
+one frame are a cut.
 
 Pack format 11 additionally exports all 202 `nagerare_sicam_tbl` tracks
 (0x3f9c40) as `throws`. Signed key times are preserved: some authored
