@@ -9,6 +9,10 @@ fn evolution_winner_camera_curves() {
     let data = ok_vf4_converter::fightdata::parse_cameras_evo(&elf).unwrap();
     assert_eq!(data["cameras"].as_array().unwrap().len(), 288);
     assert_eq!(data["throws"].as_array().unwrap().len(), 202);
+    assert_eq!(data["flights"].as_array().unwrap().len(), 115);
+    assert!(data["flights"].as_array().unwrap().iter().all(|f| f["end"].as_f64().unwrap() >= 4.0));
+    // the first and last arms of change_pose_camera
+    assert_eq!(data["old_cameras"].as_object().unwrap().len(), 37);
     assert_eq!(data["throws"][174]["channels"][0]["keys"][0][0], -28);
     let gameplay = ok_vf4_converter::assemble::gameplay(&game).unwrap();
     let jdk = &gameplay.iter().find(|f| f.file == "moves_jdk.json").unwrap().value;
