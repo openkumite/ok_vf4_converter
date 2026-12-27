@@ -534,6 +534,8 @@ fn evolution_pack() {
         assert!(
             m["stages"].as_array().unwrap().iter().any(|s| s["code"] == "ROM_OLD" && s["file"] == "stages/rom_old.glb")
         );
+        // the old arenas' own effect objects
+        assert!(["cas", "djo", "umi"].iter().all(|s| out.join(format!("assets/stages/effects/ef_{s}.glb")).is_file()));
         for f in m["fighters"].as_array().unwrap() {
             assert_eq!(f["costumes"].as_array().unwrap().len(), 2, "{}", f["name"]);
             assert!(out.join("assets").join(f["ctrl"].as_str().unwrap()).is_file(), "{}", f["ctrl"]);

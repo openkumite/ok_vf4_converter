@@ -1168,7 +1168,8 @@ pub fn effect_models(
     code: &str,
 ) -> Vec<(String, model::Model, HashMap<u32, gltf::TexRef>, Vec<String>)> {
     let mut out = vec![];
-    for prefix in ["EVOEF_", "EVOEF2_"] {
+    // (`EF_<code>`: VF4's own, which Evolution keeps for its old arenas: the castle's flags, the dojo's skies, ...)
+    for prefix in ["EVOEF_", "EVOEF2_", "EF_"] {
         let stem = format!("VF4FILES/STAGE/{prefix}{code}");
         let Some((p, d, m)) = load_model(game, &stem) else { continue };
         let (t, ..) = model_textures(&p, &d, &m, banks);
