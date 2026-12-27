@@ -325,7 +325,7 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
         }
     }
     if !effects.is_empty() {
-        let v = json!({"format": "vf4evo_stage_effects", "source": "STAGE/EVOEF_<code>, EVOEF2_<code> (.PLY, .TEX, .GID)", "stages": effects});
+        let v = json!({"format": "vf4evo_stage_effects", "source": "STAGE/EVOEF_<code>, EVOEF2_<code>, EF_<code> (.PLY, .TEX, .GID)", "stages": effects});
         put("gameplay/stage_effects.json", &serde_json::to_vec(&v)?)?;
     }
     // Evolution keeps VF4's stages whole (STAGE/PS2_<code>.MRG_GZ: model, bank, collision) for the VS select's old
