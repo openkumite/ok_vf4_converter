@@ -186,8 +186,9 @@ fn is_runtime_variant(name: &str, all: &[String]) -> bool {
     if name.starts_with("s_te") || name.starts_with("grid") {
         return true;
     }
-    if let Some((stem, n, suffix)) = runtime_variant(name) {
-        return n != 0 && all.iter().any(|s| s == &format!("{stem}_00{suffix}"));
+    if let Some((stem, n, _)) = runtime_variant(name) {
+        // (Pai's `t_kao_00` stands with `t_kao_01_3`)
+        return n != 0 && all.iter().any(|s| runtime_variant(s).is_some_and(|(t, n, _)| t == stem && n == 0));
     }
     false
 }
@@ -565,12 +566,12 @@ mod tests {
 
     #[test]
     fn runtime_variants_keep_defaults() {
-        let all: Vec<String> = ["t_kao_00", "t_kao_01", "t_kao_00_1", "t_kao_02_1", "t_matuge_00", "t_matuge_03", "t_osage_l_00", "t_osage_l_03", "t_tail", "k_te_r", "s_te_r", "grid1_2", "o_body"]
+        let all: Vec<String> = ["t_kao_00", "t_kao_01", "t_kao_00_1", "t_kao_02_1", "t_matuge_00", "t_matuge_03", "t_osage_l_00", "t_osage_l_03", "t_kao_03_3", "t_tail", "k_te_r", "s_te_r", "grid1_2", "o_body"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let dropped: Vec<&str> = all.iter().filter(|n| is_runtime_variant(n, &all)).map(|s| s.as_str()).collect();
-        assert_eq!(dropped, vec!["t_kao_01", "t_kao_02_1", "t_matuge_03", "t_osage_l_03", "s_te_r", "grid1_2"]);
+        assert_eq!(dropped, vec!["t_kao_01", "t_kao_02_1", "t_matuge_03", "t_osage_l_03", "t_kao_03_3", "s_te_r", "grid1_2"]);
     }
 
     #[test]

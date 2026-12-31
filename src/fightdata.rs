@@ -26,6 +26,7 @@ pub fn parse_secondary_evo(data: &[u8]) -> Result<Value> {
         let Some(code) = suffix.split('_').next() else { continue };
         // Retail extra-costume BSS parameter arrays are not file-backed.
         let params = symbols.iter().find(|(_, _, n)| *n == format!("{}_osage3_param", code.to_lowercase())).map(|s| s.0 as usize).filter(|p| *p < 0x736af0).unwrap_or(0x4957a0);
+        let colliders = secondary_colliders(&e, &symbols, &format!("{}_osage3_coli_tbl", code.to_lowercase()))?;
         let mut chains = Vec::new();
         for i in 0..64 {
             let chain = e.u32(*at as usize + i * 4)? as usize;
@@ -48,7 +49,8 @@ pub fn parse_secondary_evo(data: &[u8]) -> Result<Value> {
                     let param = params + index * 24;
                     joints.push(json!({"joint": format!("j_ex_{joint}"), "length": e.f32(p)?, "link": e.i32(p + 4)?,
                         "pull": e.f32(param + 4)?, "drag": e.f32(param + 8)?, "gravity": e.f32(param + 12)?,
-                        "limits": e.i16s(param, 2)?, "rest_angles": e.i16s(param + 16, 2)?}));
+                        "limits": e.i16s(param, 2)?, "rest_angles": e.i16s(param + 16, 2)?,
+                        "colliders": colliders.get(&index).cloned().unwrap_or_default()}));
                 }
                 if kind == 0 || kind == 4 { break; }
             }
@@ -60,6 +62,36 @@ pub fn parse_secondary_evo(data: &[u8]) -> Result<Value> {
     }
     Ok(json!({"format": "vf4evo_secondary", "gravity": f32::from_bits(0x3b443e72), "costumes": costumes,
         "source": {"step": 0x2b5920, "init": 0x2b6450}}))
+}
+
+/// What each secondary link is kept out of (table `name`: link number, shapes up to a type 0): 1 a ball,
+/// 2, 3 and 4 a cylinder along its joint's z, x and y, `from`..`to`.
+fn secondary_colliders(e: &Elf<'_>, symbols: &[(u32, u32, String)], name: &str) -> Result<HashMap<usize, Vec<Value>>> {
+    let mut out = HashMap::new();
+    let Some(at) = symbols.iter().find(|(_, _, n)| n == name).map(|s| s.0 as usize) else { return Ok(out) };
+    let addrs = crate::version::Version::EvoUsa.addrs();
+    for i in 0..128 {
+        let link = e.i32(at + i * 8)?;
+        if link < 0 {
+            return Ok(out);
+        }
+        let shapes = e.u32(at + i * 8 + 4)? as usize;
+        let mut list = Vec::new();
+        for k in 0.. {
+            let p = shapes + k * 28;
+            let kind = e.i16(p)?;
+            if kind == 0 {
+                break;
+            }
+            let slot = e.i16(p + 2)? as usize;
+            anyhow::ensure!((1..=4).contains(&kind) && slot < addrs.joint_count && k < 16, "invalid shape in {name}");
+            list.push(json!({"shape": (kind != 1).then(|| ["z", "x", "y"][kind as usize - 2]).unwrap_or("ball"),
+                "joint": e.cstr(e.u32(addrs.joint_names + slot * 4)? as usize, 64)?, "position": e.f32s(p + 4, 3)?,
+                "radius": e.f32(p + 16)?, "from": e.f32(p + 20)?, "to": e.f32(p + 24)?}));
+        }
+        out.insert(link as usize, list);
+    }
+    bail!("unterminated {name}")
 }
 
 /// Include the default costume accessories' OSGT chains (e.g. Lau's braid).
@@ -74,6 +106,15 @@ pub fn parse_secondary_with_items_evo(data: &[u8], read: impl Fn(&str) -> Option
         let code = costume.strip_prefix("CH_").unwrap_or(&costume);
         let Some(params) = symbols.iter().find(|(_, _, n)| *n == format!("{}_osage3_param", code.to_lowercase())).map(|s|s.0 as usize) else {continue};
         if params >= 0x736af0 {continue;}
+        let mut colliders = secondary_colliders(&e, &symbols, &format!("{}_osage3_coli_tbl", code.to_lowercase()))?;
+        // (these default hairs have tables of their own)
+        let own = match code {
+            "BLK" => "blk_kami00_osage3_coli_tbl",
+            "LAU" => "itm_lau_atam00_tbl",
+            "PAI" => "itm_pai_atam00_coli_tbl",
+            _ => "",
+        };
+        colliders.extend(secondary_colliders(&e, &symbols, own)?);
         for name in items {
             let Some(bytes) = read(&format!("{name}.ITM")) else {continue};
             if !bytes.starts_with(b"OSGT") || bytes.len() < 24 {continue;}
@@ -100,7 +141,8 @@ pub fn parse_secondary_with_items_evo(data: &[u8], read: impl Fn(&str) -> Option
                         links.push(json!({"joint":e.cstr(e.u32(addrs.joint_names+slot*4)? as usize,64)?,
                             "length":item.f32(p)?,"link":item.i32(p+4)?,"pull":e.f32(param+4)?,
                             "drag":e.f32(param+8)?,"gravity":e.f32(param+12)?,
-                            "limits":e.i16s(param,2)?,"rest_angles":e.i16s(param+16,2)?}));
+                            "limits":e.i16s(param,2)?,"rest_angles":e.i16s(param+16,2)?,
+                            "colliders":colliders.get(&index).cloned().unwrap_or_default()}));
                     }
                     if kind == 0 || kind == 4 {break;}
                 }

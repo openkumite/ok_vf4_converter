@@ -19,6 +19,15 @@ fn retail_destruction_and_secondary_tables() {
             }
         }
     }
+    // each link's own shapes, which it stays out of
+    let shapes = |code: &str, joint: &str| {
+        let chains = secondary["costumes"][code].as_array().unwrap();
+        let link = chains.iter().flat_map(|c| c["joints"].as_array().unwrap()).find(|l| l["joint"] == joint).unwrap();
+        link["colliders"].as_array().unwrap().clone()
+    };
+    assert_eq!(shapes("SH3", "j_ex_29").len(), 2);
+    let sarah = shapes("SAR", "j_ex_02");
+    assert!(!sarah.is_empty() && sarah.iter().all(|c| c["radius"].as_f64().unwrap() > 0.0));
     let fences = parse_fences_evo(&data).unwrap();
     for (stage, motion) in [("ROM", 37), ("YAM", 35)] {
         let row = &fences["stages"][stage];

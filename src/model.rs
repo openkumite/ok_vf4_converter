@@ -444,7 +444,8 @@ fn parse_object(m: &[u8], s: usize, end: usize, name: String) -> Result<Object> 
                 let o = streams[0] + (cursor[0] + i) * pos_sz;
                 v.pos = [f32le(m, o), f32le(m, o + 4), f32le(m, o + 8)];
                 let w = u32le(m, o + 12);
-                if w >> 16 == 0xffff && (w & 0xffff) != 0xffff {
+                // (the high half numbers a seam's vertices, which another object shares)
+                if w & 0xffff != 0xffff {
                     v.wset = Some((w & 0xffff) as u16);
                 }
             }
