@@ -1162,7 +1162,8 @@ pub fn arena(
                 "UMI" => ("water surface", [0.45, 0.72, 0.78, 0.42]),
                 _ => ("glass floor", [0.62, 0.82, 0.92, 0.28]),
             };
-            let (obj, tex) = collision_floor(c, floor_y, color);
+            // (the water stands a centimetre under the rim that the collision floor also covers, or the two flicker)
+            let (obj, tex) = collision_floor(c, if code == "UMI" { floor_y - 0.01 } else { floor_y }, color);
             if !obj.prims.is_empty() {
                 let mut t = HashMap::new();
                 t.insert(0u32, tex);
