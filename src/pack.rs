@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 pub const KIND: &str = "vf4";
 /// The pack's layout and content version (the engine asks to convert again when it is older).
-pub const FORMAT: i64 = 13;
+pub const FORMAT: i64 = 14;
 /// The folder of the files the game reads (its game root).
 pub const ASSETS: &str = "assets";
 
@@ -225,6 +225,7 @@ fn write_game(ctx: &Ctx, game: Game) -> Result<()> {
             put(&format!("{stem}.glb"), &gltf::model_to_glb(&model, ft.name, &texs)?)?;
             put(&format!("{stem}.rig.json"), &serde_json::to_vec(&rig_json(&model, ft.dir))?)?;
             let mut costume = serde_json::Map::new();
+            costume.insert("code".into(), json!(code));
             costume.insert("file".into(), json!(format!("{stem}.glb")));
             costume.insert("rig".into(), json!(format!("{stem}.rig.json")));
             // Evolution's costume items: the body and hands alone, and every item that goes on it (the defaults

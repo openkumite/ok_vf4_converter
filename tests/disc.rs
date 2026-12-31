@@ -536,6 +536,10 @@ fn evolution_pack() {
         );
         // the old arenas' own effect objects
         assert!(["cas", "djo", "umi"].iter().all(|s| out.join(format!("assets/stages/effects/ef_{s}.glb")).is_file()));
+        let hair: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("assets/gameplay/secondary.json")).unwrap()).unwrap();
+        let shun = std::fs::read_to_string(out.join("assets/fighters/shn_1.rig.json")).unwrap();
+        assert!(shun.contains("t_hyoutan"), "Shun's gourd");
         for f in m["fighters"].as_array().unwrap() {
             assert_eq!(f["costumes"].as_array().unwrap().len(), 2, "{}", f["name"]);
             assert!(out.join("assets").join(f["ctrl"].as_str().unwrap()).is_file(), "{}", f["ctrl"]);
@@ -543,6 +547,8 @@ fn evolution_pack() {
             // each costume's body alone and every item that goes on it, each with its rig
             for c in f["costumes"].as_array().unwrap() {
                 assert!(out.join("assets").join(c["body"].as_str().unwrap()).is_file(), "{}", c["file"]);
+                // (the name its hair and cloth are listed under)
+                assert!(hair["costumes"][c["code"].as_str().unwrap()].is_array(), "{}", c["code"]);
                 for i in c["items"].as_array().unwrap() {
                     for k in ["file", "rig"] {
                         assert!(out.join("assets").join(i[k].as_str().unwrap()).is_file(), "{}", i[k]);

@@ -1047,6 +1047,10 @@ pub fn fighter_talking_face(
     Some((m, tex))
 }
 
+/// Shun's gourd's joint, and the last link of the cord it hangs from (pp_hyoutan puts it in a hand).
+const GOURD: &str = "t_hyoutan";
+const GOURD_CORD: &str = "j_ex_29";
+
 /// A fighter's costume `code` (in `VF4FILES/CH_<dir>`) as the game shows it: body, costume items, hands; with its
 /// textures and the files it is made of.
 pub fn fighter(
@@ -1078,6 +1082,20 @@ pub fn fighter(
             parts.push((im, it));
             used.push(ip);
         }
+    }
+    // Shun's gourd is in none of the item lists (sh3_hyoutan_data: JOHA_00 goes with the default clothes)
+    let cord = parts.first().and_then(|(b, _)| b.joints.iter().find(|j| j.name == GOURD_CORD)).map(|j| j.inv_bind);
+    if let (true, Some(cord)) = (matches!(code, "SH3" | "SH4") && parts.len() > 1, cord)
+        && let Some((ip, id, mut im)) = load_model(game, &format!("{dir}/{code}_JOHA_00"))
+    {
+        let (mut it, _, _, ik) = model_textures(&ip, &id, &im, banks);
+        recolour(game, &colours, &id, ik, banks, &mut it);
+        // its long axis lies along the cord's last link, a quarter turn about it (hyoutan_xang 0x4000)
+        let turn = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let hung = model::Joint { name: GOURD.into(), inv_bind: gltf::mul(&turn, &cord) };
+        pin_rigid(&mut im, &model::Model { joints: vec![hung], ..Default::default() }, GOURD);
+        parts.push((im, it));
+        used.push(ip);
     }
     let (mut merged, mut texs) = crate::fighters::merge(parts);
     hang_ribbons(&mut merged);
