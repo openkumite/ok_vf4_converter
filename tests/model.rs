@@ -93,3 +93,20 @@ fn training_room_palette_alpha_matches_the_gs_upload() {
     assert_eq!(image.alpha_kind(), 2);
     assert!(image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 140));
 }
+
+/// A seam's vertices are numbered in the high half of the word that names their weights (Brad's
+/// shoulders, every neck): they follow their joints like the rest.
+#[test]
+fn every_vertex_of_a_skinned_body_has_weights() {
+    let Some(path) = std::env::var_os("T_VF4EVO") else {
+        eprintln!("skipped: T_VF4EVO is unset");
+        return;
+    };
+    let game = ok_vf4_converter::disc::Game::open(std::path::Path::new(&path)).unwrap();
+    for (dir, code, name) in [("MUE", "MUE", "o_mune"), ("JDK", "JDK", "o_arm_1")] {
+        let stem = format!("VF4FILES/CH_{dir}/PS2CH_{code}");
+        let (_, _, model) = ok_vf4_converter::assemble::load_model(&game, &stem).unwrap();
+        let object = model.objects.iter().find(|o| o.name == name).unwrap();
+        assert!(object.verts.iter().all(|v| v.wset.is_some()), "{code} {name}");
+    }
+}
